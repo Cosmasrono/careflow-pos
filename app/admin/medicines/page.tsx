@@ -1,11 +1,5 @@
 "use client";
 
-// Pharmacy Catalog & Stock Management:
-// 1. Edit a single specific medication in detail (Name, Strength, Form, Cost, Price, Stock).
-// 2. Or unlock "Edit All" mode to adjust prices and quantities across all rows inline.
-// 3. Apply Bulk Price Adjustments (e.g. +5% markup across formulary).
-// 4. Excel/CSV Goods Importation and stock tracking.
-
 import { useMemo, useState, useRef } from "react";
 import {
   PillIcon,

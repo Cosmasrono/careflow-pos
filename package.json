@@ -10,7 +10,8 @@
     "postinstall": "prisma generate",
     "db:push": "prisma db push",
     "db:seed": "prisma db seed",
-    "db:studio": "prisma studio"
+    "db:studio": "prisma studio",
+    "db:demo": "tsx --env-file=.env prisma/demo-data.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

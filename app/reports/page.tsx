@@ -68,8 +68,15 @@ import type {
   PaymentMethod,
   Visit,
 } from "@/lib/types";
+import {
+  DAY_MS,
+  money,
+  rangeLabel,
+  resolveRange,
+  visitDurationMs,
+  type Preset,
+} from "@/lib/analytics";
 
-type Preset = "today" | "7d" | "30d" | "month" | "all" | "custom";
 type ReportTab = "overview" | "financials" | "clinical" | "pharmacy" | "debtors";
 
 const PRESETS: { key: Preset; label: string }[] = [
@@ -88,65 +95,6 @@ const TABS: { key: ReportTab; label: string; icon: typeof BarChart3Icon; badge?:
   { key: "pharmacy", label: "Pharmacy & Stock", icon: PillIcon },
   { key: "debtors", label: "Debtors & Credit", icon: AlertCircleIcon },
 ];
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** The [from, to) window a preset (or the custom inputs) resolves to. */
-function resolveRange(
-  preset: Preset,
-  fromInput: string,
-  toInput: string,
-): { from: number; to: number } {
-  const now = new Date();
-  const endOfToday =
-    new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + DAY_MS;
-
-  switch (preset) {
-    case "today":
-      return { from: endOfToday - DAY_MS, to: endOfToday };
-    case "7d":
-      return { from: endOfToday - 7 * DAY_MS, to: endOfToday };
-    case "30d":
-      return { from: endOfToday - 30 * DAY_MS, to: endOfToday };
-    case "month":
-      return {
-        from: new Date(now.getFullYear(), now.getMonth(), 1).getTime(),
-        to: endOfToday,
-      };
-    case "custom": {
-      const from = fromInput ? new Date(`${fromInput}T00:00:00`).getTime() : 0;
-      const to = toInput
-        ? new Date(`${toInput}T00:00:00`).getTime() + DAY_MS
-        : endOfToday;
-      return {
-        from: Number.isNaN(from) ? 0 : from,
-        to: Number.isNaN(to) ? endOfToday : to,
-      };
-    }
-    default:
-      return { from: 0, to: endOfToday };
-  }
-}
-
-function rangeLabel(preset: Preset, from: number, to: number): string {
-  if (preset === "all") return "All Time (Cumulative)";
-  const fmt = (ms: number) =>
-    new Date(ms).toLocaleDateString("en-KE", {
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-    });
-  return `${fmt(from)} – ${fmt(to - 1)}`;
-}
-
-/** Total time in clinic for a completed visit, from its timeline. */
-function visitDurationMs(v: Visit): number | null {
-  const t = v.timeline;
-  if (!t || t.length < 2) return null;
-  const done = t.find((e) => e.status === "completed");
-  if (!done) return null;
-  return new Date(done.at).getTime() - new Date(t[0].at).getTime();
-}
 
 const METHOD_META: Record<
   PaymentMethod,
@@ -197,9 +145,6 @@ const CHARGE_COLORS: Record<string, { bar: string; text: string; bg: string }> =
   misc: { bar: "bg-zinc-500", text: "text-zinc-700", bg: "bg-zinc-50" },
   unallocated: { bar: "bg-amber-500", text: "text-amber-700", bg: "bg-amber-50" },
 };
-
-const money = (n: number) =>
-  `KSh ${Math.round(n).toLocaleString("en-KE")}`;
 
 const num = (n: number) => Math.round(n * 100) / 100;
 

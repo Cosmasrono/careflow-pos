@@ -158,38 +158,65 @@ export async function POST(req: Request) {
     const userPrompt = `Reconcile the following data:\n\n${reconciliationSnapshot(data, from, to)}`;
 
     if (provider === "groq") {
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+      // Groq retires model ids periodically; GROQ_MODEL overrides without
+      // a code change. Check https://api.groq.com/openai/v1/models.
+      const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+      // gpt-oss is a reasoning model: it can spend its whole output budget
+      // "thinking" and come back with no answer. Cap the thinking, give the
+      // answer room, and retry once if it's still empty.
+      let lastReason = "";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.2,
+            max_completion_tokens: 6000,
+            ...(model.startsWith("openai/gpt-oss") && { reasoning_effort: "low" }),
+            messages: [
+              { role: "system", content: SYSTEM },
+              { role: "user", content: userPrompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(60_000),
+        });
+        const payload = (await res.json().catch(() => null)) as {
+          error?: { message?: string };
+          choices?: Array<{
+            finish_reason?: string;
+            message?: { content?: string | null };
+          }>;
+          usage?: unknown;
+        } | null;
+        if (!res.ok) {
+          return NextResponse.json(
+            { error: payload?.error?.message ?? "GROQ request failed." },
+            { status: res.status || 503 },
+          );
+        }
+        const choice = payload?.choices?.[0];
+        const analysis = choice?.message?.content?.trim();
+        if (analysis) return NextResponse.json({ analysis });
+        lastReason = choice?.finish_reason ?? "unknown";
+        console.warn("AI reconciliation: empty Groq answer", {
+          model,
+          finish_reason: lastReason,
+          usage: payload?.usage,
+        });
+      }
+      return NextResponse.json(
+        {
+          error:
+            lastReason === "length"
+              ? "The AI ran out of room before answering. Try a shorter date range."
+              : "AI returned an empty response. Please try again.",
         },
-        body: JSON.stringify({
-          // Groq retires model ids periodically; GROQ_MODEL overrides without
-          // a code change. Check https://api.groq.com/openai/v1/models.
-          model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
-          temperature: 0.2,
-          messages: [
-            { role: "system", content: SYSTEM },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-      });
-      const payload = (await res.json().catch(() => null)) as {
-        error?: { message?: string };
-        choices?: Array<{ message?: { content?: string | null } }>;
-      } | null;
-      if (!res.ok) {
-        return NextResponse.json(
-          { error: payload?.error?.message ?? "GROQ request failed." },
-          { status: res.status || 503 },
-        );
-      }
-      const analysis = payload?.choices?.[0]?.message?.content?.trim();
-      if (!analysis) {
-        return NextResponse.json({ error: "AI returned an empty response." }, { status: 502 });
-      }
-      return NextResponse.json({ analysis });
+        { status: 502 },
+      );
     }
 
     const client = new Anthropic();

@@ -201,6 +201,10 @@ function ConsultPanel({ visitId }: { visitId: string }) {
   const patient = visit && patientMap(data).get(visit.patientId);
   const orders = ordersForVisit(data, visitId);
   const [complaintDraft, setComplaintDraft] = useState(visit?.complaint ?? "");
+  // Held here (not inside the form) so Finalize can save unsaved lines.
+  const [medDrafts, setMedDrafts] = useState<MedDraft[]>([{ ...blankMed }]);
+  const [finalizeError, setFinalizeError] = useState<string | null>(null);
+  const [finalizing, setFinalizing] = useState(false);
 
   // The doctor either sends the patient for tests or prescribes — never both
   // forms at once. Returning patients (results in) default to prescribing.
@@ -221,10 +225,31 @@ function ConsultPanel({ visitId }: { visitId: string }) {
     }
   };
 
-  const finalizeAndSendToPharmacy = () => {
-    // Never force a separate "Save" click before finalizing.
+  const startedDrafts = medDrafts.filter(isDraftStarted);
+  const completeDrafts = startedDrafts.filter(isDraftComplete);
+
+  const finalizeAndSendToPharmacy = async () => {
+    // Never force a separate "Save" click before finalizing — neither for the
+    // complaint nor for medicines typed into the form but not yet saved.
+    setFinalizeError(null);
+    if (startedDrafts.length !== completeDrafts.length) {
+      setFinalizeError(
+        "Finish each medicine line (medicine, dosage, frequency, duration and quantity) or remove it.",
+      );
+      return;
+    }
+    setFinalizing(true);
     saveComplaintIfDirty();
-    sendToPharmacy(visitId);
+    if (completeDrafts.length > 0) {
+      const { error } = await addPrescription(visitId, completeDrafts.map(toMedInput));
+      if (error) {
+        setFinalizing(false);
+        return;
+      }
+      setMedDrafts([{ ...blankMed }]);
+    }
+    await sendToPharmacy(visitId);
+    setFinalizing(false);
   };
 
   // Queue depth per doctor (this visit excluded) so reassignment shows load.
@@ -233,8 +258,9 @@ function ConsultPanel({ visitId }: { visitId: string }) {
   const pendingServices = orders.filter(
     (o) => o.type !== "prescription" && o.status !== "completed",
   );
-  const hasPrescription = orders.some((o) => o.type === "prescription");
-  const canFinalize = pendingServices.length === 0;
+  const hasSavedPrescription = orders.some((o) => o.type === "prescription");
+  const hasPrescription = hasSavedPrescription || completeDrafts.length > 0;
+  const canFinalize = pendingServices.length === 0 && !finalizing;
 
   return (
     <Card>
@@ -392,6 +418,7 @@ function ConsultPanel({ visitId }: { visitId: string }) {
                     {o.meds.map((m) => (
                       <li key={m.id}>
                         {m.name} — {m.dosage}, {m.frequency}, {m.duration}
+                        {m.quantity ? ` · give ${m.quantity}` : ""}
                       </li>
                     ))}
                   </ul>
@@ -424,8 +451,17 @@ function ConsultPanel({ visitId }: { visitId: string }) {
             <ServiceOrderForm visitId={visitId} />
           ) : (
             <>
-              <PrescriptionForm visitId={visitId} />
+              <PrescriptionForm
+                visitId={visitId}
+                meds={medDrafts}
+                setMeds={setMedDrafts}
+              />
               <div className="mt-5 border-t border-zinc-100 pt-4">
+                {finalizeError && (
+                  <p className="mb-2 rounded-lg bg-red-50 p-2 text-xs text-red-700">
+                    {finalizeError}
+                  </p>
+                )}
                 {/* Every patient leaves through the pharmacy, prescription or
                     not — it is the pay point, and in pay-at-end billing the
                     consultation and any tests are still owed there. */}
@@ -434,11 +470,15 @@ function ConsultPanel({ visitId }: { visitId: string }) {
                   onClick={finalizeAndSendToPharmacy}
                   className="w-full"
                 >
-                  {!canFinalize
-                    ? "Waiting for service results…"
-                    : hasPrescription
-                      ? "Finalize & send to pharmacy"
-                      : "Finalize & send to pharmacy to settle up"}
+                  {finalizing
+                    ? "Sending…"
+                    : pendingServices.length > 0
+                      ? "Waiting for service results…"
+                      : completeDrafts.length > 0
+                        ? "Save prescription & send to pharmacy"
+                        : hasPrescription
+                          ? "Finalize & send to pharmacy"
+                          : "Finalize & send to pharmacy to settle up"}
                 </Button>
                 {canFinalize && !hasPrescription && (
                   <p className="mt-2 text-xs text-zinc-500">
@@ -632,7 +672,9 @@ function ServiceOrderForm({ visitId }: { visitId: string }) {
   );
 }
 
-type MedDraft = Omit<Med, "id" | "dispensed">;
+/** A medicine line being written. `qtyEdited` marks that the doctor typed the
+ *  quantity themselves, so it stops following the dosage/frequency/duration. */
+type MedDraft = Omit<Med, "id" | "dispensed"> & { qtyEdited?: boolean };
 const blankMed: MedDraft = {
   name: "",
   dosage: "",
@@ -640,70 +682,173 @@ const blankMed: MedDraft = {
   duration: "",
 };
 
-function PrescriptionForm({ visitId }: { visitId: string }) {
-  const data = useClinic();
-  const [meds, setMeds] = useState<MedDraft[]>([{ ...blankMed }]);
-  const [busy, setBusy] = useState(false);
+const isDraftStarted = (m: MedDraft) =>
+  !!(m.medicineId || m.dosage.trim() || m.frequency.trim() || m.duration.trim() || m.quantity);
+const isDraftComplete = (m: MedDraft) =>
+  !!(m.medicineId && m.name.trim() && m.dosage.trim() && m.frequency.trim() && m.duration.trim()) &&
+  Number.isInteger(m.quantity) &&
+  (m.quantity ?? 0) >= 1;
+const toMedInput = (draft: MedDraft): Omit<Med, "id" | "dispensed"> => {
+  const m = { ...draft };
+  delete m.qtyEdited; // UI-only flag
+  return m;
+};
 
-  const update = (i: number, k: keyof MedDraft, value: string) =>
+/** Doses per day from free-text frequency: "twice daily", "BD", "3x", "every 8 hours". */
+function dosesPerDay(frequency: string): number | null {
+  const f = frequency.toLowerCase();
+  const everyHours = f.match(/every\s*(\d+)\s*(h|hr|hrs|hour|hours)\b/);
+  if (everyHours) return Math.max(1, Math.round(24 / Number(everyHours[1])));
+  if (/\b(qid|qds|four times|4\s*x|x\s*4)\b/.test(f)) return 4;
+  if (/\b(tds|tid|thrice|three times|3\s*x|x\s*3)\b/.test(f)) return 3;
+  if (/\b(bd|bid|twice|two times|2\s*x|x\s*2)\b/.test(f)) return 2;
+  if (/\b(od|once|daily|nocte|mane|1\s*x|x\s*1)\b/.test(f)) return 1;
+  return null;
+}
+
+/** Days from free-text duration: "5 days", "1 week", "2/52", or a bare "5". */
+function durationDays(duration: string): number | null {
+  const d = duration.toLowerCase().trim();
+  const m = d.match(/(\d+)\s*(d|day|days|w|wk|wks|week|weeks|\/52|m|month|months|\/12)?\b/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  const unit = m[2] ?? "d";
+  if (/^(w|wk|wks|week|weeks|\/52)$/.test(unit)) return n * 7;
+  if (/^(m|month|months|\/12)$/.test(unit)) return n * 30;
+  return n;
+}
+
+/** Suggested units to dispense. Only countable forms (tablets, capsules…) are
+ *  multiplied out; a syrup, cream or inhaler defaults to one pack. */
+function suggestQuantity(m: MedDraft, form: string | undefined): number | null {
+  const countable = /tab|cap|sachet|pessar|suppos/i.test(form ?? "");
+  if (!countable) return m.medicineId ? 1 : null;
+  const perDay = dosesPerDay(m.frequency);
+  const days = durationDays(m.duration);
+  if (!perDay || !days) return null;
+  // "2 tabs" → 2 per dose; "500mg" → 1 per dose
+  const perDose = Number(m.dosage.match(/^\s*(\d+(?:\.\d+)?)\s*(tab|tabs|tablet|tablets|cap|caps|capsule|capsules|sachet|sachets)\b/i)?.[1] ?? 1);
+  return Math.ceil(perDose * perDay * days);
+}
+
+function PrescriptionForm({
+  visitId,
+  meds,
+  setMeds,
+}: {
+  visitId: string;
+  meds: MedDraft[];
+  setMeds: React.Dispatch<React.SetStateAction<MedDraft[]>>;
+}) {
+  const data = useClinic();
+  const [busy, setBusy] = useState(false);
+  const formOf = (id?: string) => data.medicines.find((x) => x.id === id)?.form;
+
+  // Apply a change, then re-suggest the quantity unless the doctor set it by hand.
+  const change = (i: number, patch: Partial<MedDraft>) =>
     setMeds((list) =>
-      list.map((m, idx) => (idx === i ? { ...m, [k]: value } : m)),
+      list.map((m, idx) => {
+        if (idx !== i) return m;
+        const next = { ...m, ...patch };
+        if (!next.qtyEdited) next.quantity = suggestQuantity(next, formOf(next.medicineId)) ?? undefined;
+        return next;
+      }),
     );
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const valid = meds.filter((m) => m.medicineId && m.name.trim() && m.dosage.trim() && m.frequency.trim() && m.duration.trim());
+    const valid = meds.filter(isDraftComplete);
     if (valid.length === 0) return;
     setBusy(true);
-    await addPrescription(visitId, valid);
+    const { error } = await addPrescription(visitId, valid.map(toMedInput));
     setBusy(false);
-    setMeds([{ ...blankMed }]);
+    if (!error) setMeds([{ ...blankMed }]);
   };
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
       <h3 className="text-sm font-semibold text-zinc-700">Prescribe</h3>
-      {meds.map((m, i) => (
-        <div key={i} className="grid grid-cols-2 gap-2">
-          <select
-            className={inputClass}
-            value={m.medicineId ?? ""}
-            onChange={(e) => {
-              const item = data.medicines.find((medicine) => medicine.id === e.target.value);
-              setMeds((list) => list.map((line, idx) => idx === i ? {
-                ...line,
-                medicineId: item?.id,
-                name: item ? `${item.name} ${item.strength}`.trim() : "",
-              } : line));
-            }}
-          >
-            <option value="">Choose medicine…</option>
-            {data.medicines.map((medicine) => (
-              <option key={medicine.id} value={medicine.id} disabled={medicine.stock <= 0}>
-                {medicine.name} {medicine.strength} · {medicine.stock > 0 ? `${medicine.stock} in stock` : "out of stock"}
-              </option>
-            ))}
-          </select>
-          <input
-            className={inputClass}
-            placeholder="Dosage"
-            value={m.dosage}
-            onChange={(e) => update(i, "dosage", e.target.value)}
-          />
-          <input
-            className={inputClass}
-            placeholder="Frequency"
-            value={m.frequency}
-            onChange={(e) => update(i, "frequency", e.target.value)}
-          />
-          <input
-            className={inputClass}
-            placeholder="Duration"
-            value={m.duration}
-            onChange={(e) => update(i, "duration", e.target.value)}
-          />
-        </div>
-      ))}
+      <p className="-mt-2 text-xs text-zinc-500">
+        The pharmacy hands over exactly what you write here, including the quantity.
+      </p>
+      {meds.map((m, i) => {
+        const stock = data.medicines.find((x) => x.id === m.medicineId)?.stock;
+        return (
+          <div key={i} className="flex flex-col gap-2 rounded-xl border border-zinc-200 p-3">
+            <div className="flex gap-2">
+              <select
+                className={`${inputClass} flex-1`}
+                value={m.medicineId ?? ""}
+                onChange={(e) => {
+                  const item = data.medicines.find((medicine) => medicine.id === e.target.value);
+                  change(i, {
+                    medicineId: item?.id,
+                    name: item ? `${item.name} ${item.strength}`.trim() : "",
+                  });
+                }}
+              >
+                <option value="">Choose medicine…</option>
+                {data.medicines.map((medicine) => (
+                  <option key={medicine.id} value={medicine.id} disabled={medicine.stock <= 0}>
+                    {medicine.name} {medicine.strength} · {medicine.stock > 0 ? `${medicine.stock} in stock` : "out of stock"}
+                  </option>
+                ))}
+              </select>
+              {meds.length > 1 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`Remove medicine line ${i + 1}`}
+                  onClick={() => setMeds((list) => list.filter((_, idx) => idx !== i))}
+                >
+                  <Trash2Icon className="size-4" />
+                </Button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <input
+                className={inputClass}
+                placeholder="Dosage e.g. 2 tabs"
+                value={m.dosage}
+                onChange={(e) => change(i, { dosage: e.target.value })}
+              />
+              <input
+                className={inputClass}
+                placeholder="Frequency e.g. twice daily"
+                value={m.frequency}
+                onChange={(e) => change(i, { frequency: e.target.value })}
+              />
+              <input
+                className={inputClass}
+                placeholder="Duration e.g. 5 days"
+                value={m.duration}
+                onChange={(e) => change(i, { duration: e.target.value })}
+              />
+              <input
+                className={inputClass}
+                type="number"
+                min={1}
+                step={1}
+                placeholder="Quantity"
+                aria-label="Quantity to dispense"
+                value={m.quantity ?? ""}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  // Clearing the box hands control back to the automatic suggestion.
+                  if (raw === "") change(i, { qtyEdited: false });
+                  else change(i, { quantity: Math.max(0, Math.floor(Number(raw))), qtyEdited: true });
+                }}
+              />
+            </div>
+            {m.quantity != null && stock != null && m.quantity > stock && (
+              <p className="text-xs text-amber-700">
+                Only {stock} in stock — the pharmacy can give at most that many.
+              </p>
+            )}
+          </div>
+        );
+      })}
       <div className="flex gap-2">
         <Button
           type="button"
@@ -713,10 +858,11 @@ function PrescriptionForm({ visitId }: { visitId: string }) {
         >
           + Add medicine
         </Button>
-        <Button type="submit" variant="secondary" size="sm" disabled={busy || !meds.some((m) => m.medicineId && m.dosage && m.frequency && m.duration)}>
+        <Button type="submit" variant="secondary" size="sm" disabled={busy || !meds.some(isDraftComplete)}>
           {busy ? "Saving…" : "Save prescription"}
         </Button>
       </div>
     </form>
   );
 }
+

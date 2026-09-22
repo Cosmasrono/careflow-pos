@@ -44,6 +44,19 @@ const money = (n: number) =>
 const medicineLabel = (m: Medicine) =>
   `${m.name} ${m.strength}`.replace(" —", "").trim();
 
+/** Units prescribed per catalog medicine; null when a legacy line has no
+ *  catalog link (then the shelf search stays available). Same rule as the
+ *  server's prescribedAllowance, which checkout enforces. */
+function prescribedAllowanceOf(meds: Med[]): Map<ID, number> | null {
+  const allowance = new Map<ID, number>();
+  for (const m of meds) {
+    if (!m.medicineId) return null;
+    const qty = m.quantity ?? Number.POSITIVE_INFINITY;
+    allowance.set(m.medicineId, (allowance.get(m.medicineId) ?? 0) + qty);
+  }
+  return allowance;
+}
+
 interface Receipt {
   patient: string;
   mrn: string;
@@ -68,7 +81,7 @@ export default function PharmacyPage() {
     <div>
       <PageHeader
         title="Pharmacy"
-        subtitle="Search the shelf, build the patient's cart, take payment, and close the visit"
+        subtitle="Hand over what the doctor prescribed, take payment, and close the visit"
       />
 
       {receipt && (
@@ -117,7 +130,22 @@ function PosCard({
 }) {
   const data = useClinic();
   const [query, setQuery] = useState("");
-  const [cart, setCart] = useState<Map<ID, number>>(new Map()); // medicineId → qty
+  const prescribed = prescriptions.flatMap((o) => o.meds ?? []);
+  // What the doctor prescribed, medicineId → units (mirrors the server's
+  // prescribedAllowance). null = an old prescription line not tied to the
+  // catalog, so the pharmacist has to find it on the shelf the old way.
+  const allowance = prescribedAllowanceOf(prescribed);
+  const allowedQty = (id: ID) => allowance?.get(id) ?? Number.POSITIVE_INFINITY;
+  // The cart starts as the prescription itself — the pharmacist hands it over.
+  const [cart, setCart] = useState<Map<ID, number>>(() => {
+    const initial = new Map<ID, number>();
+    for (const [id, qty] of allowance ?? []) {
+      const stock = data.medicines.find((m) => m.id === id)?.stock ?? 0;
+      const give = Math.min(Number.isFinite(qty) ? qty : 1, stock);
+      if (give > 0) initial.set(id, give);
+    }
+    return initial;
+  }); // medicineId → qty
   const [method, setMethod] = useState<PaymentMethod>("cash");
   const [reference, setReference] = useState("");
   const [cashReceived, setCashReceived] = useState("");
@@ -126,7 +154,6 @@ function PosCard({
   const [error, setError] = useState<string | null>(null);
 
   const catalog = new Map(data.medicines.map((m) => [m.id, m]));
-  const prescribed = prescriptions.flatMap((o) => o.meds ?? []);
 
   const q = query.trim().toLowerCase();
   const results = q
@@ -145,8 +172,13 @@ function PosCard({
       return next;
     });
   const addToCart = (m: Medicine) => {
-    setQty(m.id, Math.min((cart.get(m.id) ?? 0) + 1, m.stock));
+    setQty(m.id, Math.min((cart.get(m.id) ?? 0) + 1, m.stock, allowedQty(m.id)));
     setQuery("");
+  };
+  // Put a prescribed line back after the pharmacist removed it.
+  const restoreLine = (m: Medicine) => {
+    const qty = allowedQty(m.id);
+    setQty(m.id, Math.min(Number.isFinite(qty) ? qty : 1, m.stock));
   };
 
   const cartLines = [...cart.entries()]
@@ -173,10 +205,10 @@ function PosCard({
   // A patient who was never prescribed anything still has to settle their
   // bill, so an empty cart is fine as long as something is outstanding.
   const hasSomethingToSettle = cartLines.length > 0 || owed.length > 0;
-  // …and a patient who paid at every gate and was prescribed nothing has no
-  // money left to take: the desk just closes them out. A prescription with an
-  // empty cart is never this case — those medicines still have to be sold.
-  const nothingToCollect = !hasSomethingToSettle && prescribed.length === 0;
+  // …and with nothing carted and nothing owed there is no money to take: the
+  // desk just closes the visit. That covers "nothing prescribed" as well as
+  // every prescribed item being out of stock or declined by the patient.
+  const nothingToCollect = !hasSomethingToSettle;
   const ready =
     hasSomethingToSettle &&
     inStock &&
@@ -284,15 +316,27 @@ function PosCard({
             <ul className="flex flex-col gap-2 text-sm text-zinc-700">
               {prescribed.map((m: Med) => {
                 const stockItem = m.medicineId ? catalog.get(m.medicineId) : undefined;
-                const alreadyAdded = stockItem ? cart.has(stockItem.id) : false;
+                const inCart = stockItem ? cart.get(stockItem.id) ?? 0 : 0;
                 return (
                 <li key={m.id} className="rounded-xl border border-zinc-200 bg-white p-3">
                   <div className="flex items-start justify-between gap-3">
-                    <span><strong>{m.name}</strong><span className="mt-1 block text-xs text-zinc-500">{m.dosage} · {m.frequency} · {m.duration}</span></span>
+                    <span>
+                      <strong>{m.name}</strong>
+                      <span className="mt-1 block text-xs text-zinc-500">{m.dosage} · {m.frequency} · {m.duration}</span>
+                      {m.quantity != null && (
+                        <span className="mt-1 block text-xs font-medium text-teal-700">Give {m.quantity}</span>
+                      )}
+                    </span>
                     {stockItem ? (
-                      <Button size="sm" variant="secondary" disabled={stockItem.stock <= 0 || alreadyAdded} onClick={() => addToCart(stockItem)}>
-                        {stockItem.stock <= 0 ? "Out of stock" : alreadyAdded ? "Added" : "Add to cart"}
-                      </Button>
+                      stockItem.stock <= 0 ? (
+                        <span className="rounded-full bg-red-50 px-2 py-1 text-xs text-red-700">Out of stock</span>
+                      ) : inCart > 0 ? (
+                        <span className="rounded-full bg-teal-50 px-2 py-1 text-xs text-teal-700">In cart</span>
+                      ) : (
+                        <Button size="sm" variant="secondary" onClick={() => restoreLine(stockItem)}>
+                          Add back
+                        </Button>
+                      )
                     ) : (
                       <span className="rounded-full bg-amber-50 px-2 py-1 text-xs text-amber-700">Legacy · search shelf</span>
                     )}
@@ -302,6 +346,10 @@ function PosCard({
             </ul>
           )}
 
+          {/* Only the doctor decides what the patient gets. The shelf search
+              survives solely for old prescriptions written as free text. */}
+          {allowance === null && (
+          <>
           <h3 className="mb-2 mt-4 text-sm font-semibold text-zinc-700">
             Find medicine
           </h3>
@@ -311,7 +359,9 @@ function PosCard({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          {q && (
+          </>
+          )}
+          {allowance === null && q && (
             <ul className="mt-2 flex flex-col gap-1">
               {results.length === 0 && (
                 <li className="rounded-lg bg-zinc-50 px-3 py-2 text-sm text-zinc-500">
@@ -356,7 +406,9 @@ function PosCard({
             <p className="rounded-lg bg-zinc-50 px-3 py-6 text-center text-sm text-zinc-500">
               {owed.length > 0
                 ? "Nothing to dispense — you can still settle the bill below."
-                : "Search the shelf and add medicines to the cart."}
+                : allowance === null
+                  ? "Search the shelf and add medicines to the cart."
+                  : "Nothing to hand over."}
             </p>
           )}
           {cartLines.length > 0 && (
@@ -376,15 +428,19 @@ function PosCard({
                     className={`${inputClass} h-8 w-16 px-2`}
                     type="number"
                     min={1}
-                    max={med.stock}
+                    max={Math.min(med.stock, allowedQty(med.id))}
                     value={qty}
                     onChange={(e) =>
                       setQty(
                         med.id,
-                        Math.min(Number(e.target.value) || 0, med.stock),
+                        // Can give less than prescribed, never more.
+                        Math.min(Number(e.target.value) || 0, med.stock, allowedQty(med.id)),
                       )
                     }
                   />
+                  {Number.isFinite(allowedQty(med.id)) && (
+                    <span className="text-xs text-zinc-400">/ {allowedQty(med.id)}</span>
+                  )}
                   <span className="w-24 text-right font-medium">
                     {money(qty * med.unitPrice)}
                   </span>
@@ -434,8 +490,9 @@ function PosCard({
               take, so the till hides itself and just offers the exit. */}
           {nothingToCollect && (
             <p className="mt-3 rounded-lg bg-zinc-50 p-3 text-sm text-zinc-600">
-              Nothing was prescribed and the bill is fully settled — there is no
-              money left to take.
+              {prescribed.length === 0
+                ? "Nothing was prescribed and the bill is fully settled — there is no money left to take."
+                : "Nothing is being handed over and the bill is settled. Closing ends the visit without handing anything over."}
             </p>
           )}
 

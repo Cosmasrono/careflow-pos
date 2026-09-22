@@ -1,7 +1,8 @@
 // REST boundary between the browser and MongoDB.
 //   GET  /api/clinic        → the whole dataset (doctors, patients, visits, orders)
-//   POST /api/clinic        → { action, payload }, performs the mutation and
-//                             returns the fresh dataset so the client stays in sync.
+//   GET  /api/clinic?since= → only records changed after the cursor (`partial`)
+//   POST /api/clinic        → { action, payload, since? }, performs the mutation and
+//                             returns the fresh dataset (or the changes since `since`).
 
 import { NextResponse } from "next/server";
 import * as repo from "@/lib/server/clinic-repo";
@@ -16,7 +17,14 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+/** A valid `since` cursor, or undefined for a full load. */
+function parseSince(value: unknown): Date | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
+
+export async function GET(req: Request) {
   try {
     const session = await getSession();
     if (!session) {
@@ -24,6 +32,7 @@ export async function GET() {
     }
     const data = await repo.getClinicData({
       includeFinance: hasPermission(session.role, "clinic.finance.manage"),
+      since: parseSince(new URL(req.url).searchParams.get("since")),
     });
     return NextResponse.json(data);
   } catch (err) {
@@ -105,7 +114,7 @@ const SESSION_STAMPS: Record<string, (s: SessionUser) => object> = {
 
 export async function POST(req: Request) {
   try {
-    const { action, payload } = await req.json();
+    const { action, payload, since } = await req.json();
     const handler = handlers[action];
     if (!handler) {
       return NextResponse.json(
@@ -133,8 +142,11 @@ export async function POST(req: Request) {
     if (result && typeof result === "object" && "error" in result) {
       return NextResponse.json(result, { status: 409 });
     }
+    // Reply with just what changed since the client's last sync — the action's
+    // own writes included — instead of re-sending the whole clinic.
     const data = await repo.getClinicData({
       includeFinance: hasPermission(session.role, "clinic.finance.manage"),
+      since: parseSince(since),
     });
     return NextResponse.json(data);
   } catch (err) {

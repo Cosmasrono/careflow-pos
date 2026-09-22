@@ -45,13 +45,120 @@ function setData(next: ClinicData) {
   listeners.forEach((l) => l());
 }
 
+// Bumped whenever a mutation lands. A background refresh that started before
+// then carries older data and must not overwrite the mutation's result.
+let version = 0;
+let inFlight = false;
+// Server cursor from the last response. Once set, refreshes and actions ask
+// only for what changed after it instead of the whole clinic.
+let cursor: string | undefined;
+
+/** Replace records by id and add new ones. Returns `prev` itself when nothing
+ *  actually differs, so an idle refresh doesn't re-render every screen. */
+function upsertById<T extends { id: ID }>(prev: T[], changes: T[], newestFirst = false): T[] {
+  if (changes.length === 0) return prev;
+  const index = new Map(prev.map((item, i) => [item.id, i]));
+  const next = [...prev];
+  const added: T[] = [];
+  let dirty = false;
+  for (const item of changes) {
+    const i = index.get(item.id);
+    if (i === undefined) {
+      added.push(item);
+      dirty = true;
+    } else if (JSON.stringify(next[i]) !== JSON.stringify(item)) {
+      next[i] = item;
+      dirty = true;
+    }
+  }
+  if (!dirty) return prev;
+  return newestFirst ? [...added.reverse(), ...next] : [...next, ...added];
+}
+
+/** Adopt a server response: a full dataset replaces everything; a partial one
+ *  is merged into what the screen already has. */
+function mergeData(prev: ClinicData, next: ClinicData): ClinicData {
+  cursor = next.syncedAt;
+  if (!next.partial) return next;
+  const patients = upsertById(prev.patients, next.patients);
+  const visits = upsertById(prev.visits, next.visits);
+  const orders = upsertById(prev.orders, next.orders);
+  const mpesaTransactions = upsertById(prev.mpesaTransactions, next.mpesaTransactions, true);
+  // Small tables always arrive whole.
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const smallSame =
+    same(prev.doctors, next.doctors) &&
+    same(prev.medicines, next.medicines) &&
+    same(prev.serviceCatalog, next.serviceCatalog) &&
+    same(prev.settings, next.settings) &&
+    same(prev.expenses, next.expenses) &&
+    same(prev.cashCounts, next.cashCounts);
+  if (
+    smallSame &&
+    patients === prev.patients &&
+    visits === prev.visits &&
+    orders === prev.orders &&
+    mpesaTransactions === prev.mpesaTransactions
+  ) {
+    return prev;
+  }
+  return {
+    ...next,
+    patients,
+    visits,
+    orders,
+    mpesaTransactions,
+    partial: undefined,
+  };
+}
+
+function adopt(next: ClinicData): ClinicData {
+  const merged = mergeData(state, next);
+  if (merged !== state) setData(merged);
+  return merged;
+}
+
 async function hydrate() {
+  if (inFlight) return;
+  inFlight = true;
+  const startedAt = version;
   try {
-    const res = await fetch("/api/clinic");
-    if (res.ok) setData(await res.json());
+    const url = cursor ? `/api/clinic?since=${encodeURIComponent(cursor)}` : "/api/clinic";
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return;
+    const data: ClinicData = await res.json();
+    // An action landed meanwhile with newer data — this reply is stale.
+    if (startedAt !== version) return;
+    adopt(data);
   } catch (err) {
     console.error("Failed to load clinic data", err);
+  } finally {
+    inFlight = false;
   }
+}
+
+// Stations hand patients to each other (reception → doctor → lab → pharmacy),
+// so every open screen re-checks the server regularly and whenever the tab
+// comes back into view — nobody has to reload to see a newly arrived patient.
+const POLL_MS = 8000;
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+const refreshIfVisible = () => {
+  if (document.visibilityState === "visible") void hydrate();
+};
+
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(refreshIfVisible, POLL_MS);
+  document.addEventListener("visibilitychange", refreshIfVisible);
+  window.addEventListener("focus", refreshIfVisible);
+}
+
+function stopPolling() {
+  if (!pollTimer) return;
+  clearInterval(pollTimer);
+  pollTimer = null;
+  document.removeEventListener("visibilitychange", refreshIfVisible);
+  window.removeEventListener("focus", refreshIfVisible);
 }
 
 type ActResult = { data: ClinicData | null; error: string | null };
@@ -91,7 +198,7 @@ async function act(action: string, payload?: unknown): Promise<ActResult> {
     const res = await fetch("/api/clinic", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, payload }),
+      body: JSON.stringify({ action, payload, since: cursor }),
     });
     if (res.status === 409) {
       const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -104,8 +211,10 @@ async function act(action: string, payload?: unknown): Promise<ActResult> {
       notify("error", "Action failed.");
       return { data: null, error: "Action failed" };
     }
-    const data: ClinicData = await res.json();
-    setData(data);
+    version++;
+    // Callers read the result (e.g. to find the visit just created), so hand
+    // back the complete merged dataset, not the partial reply.
+    const data = adopt((await res.json()) as ClinicData);
     const message = ACTION_SUCCESS_MESSAGES[action];
     if (message) notify("success", message);
     return { data, error: null };
@@ -124,7 +233,11 @@ function subscribe(cb: () => void) {
     loaded = true;
     void hydrate();
   }
-  return () => listeners.delete(cb);
+  startPolling();
+  return () => {
+    listeners.delete(cb);
+    if (listeners.size === 0) stopPolling();
+  };
 }
 
 export function useClinic(): ClinicData {

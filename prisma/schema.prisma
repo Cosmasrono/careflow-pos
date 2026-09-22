@@ -28,6 +28,7 @@ type Med {
   dosage     String
   frequency  String
   duration   String
+  quantity   Int? // units the doctor prescribed; the pharmacy may dispense up to this. null on older prescriptions
   dispensed  Boolean
 }
 
@@ -263,6 +264,9 @@ model Order {
   result        String?
   meds          Med[]
   createdAt     DateTime    @default(now())
+  // Lets screens fetch only orders that changed since their last refresh.
+  // Optional because orders written before this field existed don't have it.
+  updatedAt     DateTime?   @updatedAt
   completedAt   DateTime?
 }
 

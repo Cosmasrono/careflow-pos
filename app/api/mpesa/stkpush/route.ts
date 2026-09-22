@@ -9,6 +9,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { mpesaConfigured, normalizePhone, stkPush } from "@/lib/server/mpesa";
+import { checkPrescribedCart } from "@/lib/server/clinic-repo";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,6 +64,11 @@ export async function POST(req: Request) {
     }
     if (items.length === 0 && outstanding === 0) {
       return NextResponse.json({ error: "The cart is empty." }, { status: 400 });
+    }
+    // Same rule checkout enforces — never take money for a cart it will refuse.
+    if (body.visitId && items.length > 0) {
+      const cartError = await checkPrescribedCart(body.visitId, items);
+      if (cartError) return NextResponse.json({ error: cartError }, { status: 400 });
     }
 
     const medicines = await prisma.medicine.findMany({

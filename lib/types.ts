@@ -91,6 +91,9 @@ export interface Med {
   dosage: string; // e.g. "500mg"
   frequency: string; // e.g. "twice daily"
   duration: string; // e.g. "5 days"
+  /** Units to hand over (tablets, bottles…). Set by the doctor; the pharmacy
+   *  can dispense less but never more. Absent on older prescriptions. */
+  quantity?: number;
   dispensed: boolean;
 }
 
@@ -284,4 +287,9 @@ export interface ClinicData {
   expenses: Expense[]; // admin-only; empty for other roles
   cashCounts: CashCount[]; // admin-only; empty for other roles
   mpesaTransactions: MpesaTxn[]; // admin-only; empty for other roles
+  /** Server cursor: pass back as `since` to get only what changed after it. */
+  syncedAt?: string;
+  /** Set on an incremental response: patients, visits, orders and M-Pesa
+   *  transactions hold only changed records, to be merged into the full set. */
+  partial?: true;
 }

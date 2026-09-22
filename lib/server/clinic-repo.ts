@@ -349,7 +349,19 @@ async function doctorAbsentError(
 export async function getClinicData(opts?: {
   // Expenses are financial data — only admins get them in the dataset.
   includeFinance?: boolean;
+  /** Incremental refresh: only patients, visits, orders and M-Pesa records
+   *  changed after this moment (the client merges them by id). The small
+   *  tables — doctors, medicines, catalog, settings, expenses, cash counts —
+   *  always come in full, so deletions and edits there need no tracking. */
+  since?: Date;
 }): Promise<ClinicData> {
+  // Taken before querying. The cursor handed back is a little earlier still,
+  // so a write that lands mid-query (or on a server with a slightly skewed
+  // clock) is re-sent next time rather than missed; merging by id makes a
+  // repeat harmless.
+  const startedAt = Date.now();
+  const since = opts?.since;
+  const changed = since ? { updatedAt: { gt: since } } : {};
   const [
     allDoctors,
     absent,
@@ -368,9 +380,13 @@ export async function getClinicData(opts?: {
       orderBy: { name: "asc" },
     }),
     absentUserIds(),
-    prisma.patient.findMany({ orderBy: { createdAt: "asc" } }),
-    prisma.visit.findMany({ orderBy: { createdAt: "asc" } }),
-    prisma.order.findMany({ orderBy: { createdAt: "asc" } }),
+    // Patients are never edited after registration, so creation time suffices.
+    prisma.patient.findMany({
+      where: since ? { createdAt: { gt: since } } : {},
+      orderBy: { createdAt: "asc" },
+    }),
+    prisma.visit.findMany({ where: changed, orderBy: { createdAt: "asc" } }),
+    prisma.order.findMany({ where: changed, orderBy: { createdAt: "asc" } }),
     prisma.medicine.findMany({ orderBy: { name: "asc" } }),
     prisma.serviceItem.findMany({
       where: { active: true },
@@ -384,7 +400,7 @@ export async function getClinicData(opts?: {
       ? prisma.cashCount.findMany({ orderBy: { date: "desc" } })
       : Promise.resolve([]),
     opts?.includeFinance
-      ? prisma.mpesaTransaction.findMany({ orderBy: { createdAt: "desc" } })
+      ? prisma.mpesaTransaction.findMany({ where: changed, orderBy: { createdAt: "desc" } })
       : Promise.resolve([]),
   ]);
 
@@ -417,6 +433,8 @@ export async function getClinicData(opts?: {
       visitId: t.visitId ?? undefined,
       createdAt: t.createdAt.toISOString(),
     })),
+    syncedAt: new Date(startedAt - 15_000).toISOString(),
+    ...(since && { partial: true as const }),
   };
 }
 
@@ -1158,9 +1176,31 @@ export async function payCharges(input: {
 export async function addPrescription(input: {
   visitId: ID;
   meds: Omit<Med, "id" | "dispensed">[];
-}) {
-  const meds: Med[] = input.meds.map((m) => ({
-    ...m,
+}): Promise<{ error: string } | void> {
+  const lines = input.meds ?? [];
+  if (lines.length === 0) return { error: "Add at least one medicine." };
+  // The pharmacy dispenses exactly what is written here, so every line must
+  // name a real catalog item and a whole-unit quantity.
+  const catalog = await prisma.medicine.findMany({
+    where: { id: { in: lines.map((m) => m.medicineId ?? "").filter(Boolean) } },
+    select: { id: true },
+  });
+  const known = new Set(catalog.map((m) => m.id));
+  for (const m of lines) {
+    if (!m.medicineId || !known.has(m.medicineId)) {
+      return { error: `Choose ${m.name || "each medicine"} from the pharmacy list.` };
+    }
+    if (!Number.isInteger(m.quantity) || (m.quantity ?? 0) < 1) {
+      return { error: `Enter how many units of ${m.name} to give.` };
+    }
+  }
+  const meds: Med[] = lines.map((m) => ({
+    medicineId: m.medicineId,
+    name: m.name,
+    dosage: m.dosage,
+    frequency: m.frequency,
+    duration: m.duration,
+    quantity: m.quantity,
     id: crypto.randomUUID(),
     dispensed: false,
   }));
@@ -1257,7 +1297,24 @@ export async function completeServiceOrder(input: {
   }
 }
 
-export async function sendToPharmacy(input: { visitId: ID }) {
+export async function sendToPharmacy(input: {
+  visitId: ID;
+}): Promise<{ error: string } | void> {
+  const visit = await prisma.visit.findUnique({ where: { id: input.visitId } });
+  if (!visit) return { error: "Visit not found." };
+  if (visit.status !== "with-doctor" && visit.status !== "back-to-doctor") {
+    return { error: "Only a patient who is with the doctor can be sent to the pharmacy." };
+  }
+  const pendingServices = await prisma.order.count({
+    where: {
+      visitId: input.visitId,
+      type: { not: "prescription" },
+      status: { not: "completed" },
+    },
+  });
+  if (pendingServices > 0) {
+    return { error: "Wait for every test result before sending the patient on." };
+  }
   await prisma.visit.update({
     where: { id: input.visitId },
     data: { status: "awaiting-pharmacy", timeline: stage("awaiting-pharmacy") },
@@ -1312,6 +1369,43 @@ export async function dispenseAndClose(input: {
  *  medicines *plus* every charge that accumulated earlier (consultation, lab).
  *  In per-stage mode those earlier charges are already settled, so the same
  *  code path just bills the medicines. */
+/** How much of each catalog medicine the doctor prescribed on a visit
+ *  (medicineId → units). A line without a quantity has no cap. Returns null —
+ *  no restriction — when the visit has a legacy prescription line that isn't
+ *  tied to a catalog item, since the pharmacist must find those on the shelf. */
+export async function prescribedAllowance(visitId: ID): Promise<Map<ID, number> | null> {
+  const orders = await prisma.order.findMany({
+    where: { visitId, type: "prescription" },
+    select: { meds: true },
+  });
+  const allowance = new Map<ID, number>();
+  for (const med of orders.flatMap((o) => o.meds)) {
+    if (!med.medicineId) return null;
+    const qty = med.quantity ?? Number.POSITIVE_INFINITY;
+    allowance.set(med.medicineId, (allowance.get(med.medicineId) ?? 0) + qty);
+  }
+  return allowance;
+}
+
+/** The pharmacy dispenses what the doctor prescribed — it may give less (out
+ *  of stock, patient declines) but never something else or more. Returns an
+ *  error message, or null when the cart is within the prescription. */
+export async function checkPrescribedCart(
+  visitId: ID,
+  items: { medicineId: ID; quantity: number }[],
+): Promise<string | null> {
+  const allowance = await prescribedAllowance(visitId);
+  if (!allowance) return null;
+  const carted = new Map<ID, number>();
+  for (const i of items) carted.set(i.medicineId, (carted.get(i.medicineId) ?? 0) + i.quantity);
+  for (const [medicineId, qty] of carted) {
+    const allowed = allowance.get(medicineId);
+    if (allowed === undefined) return "Only medicines the doctor prescribed can be dispensed.";
+    if (qty > allowed) return `The doctor prescribed ${allowed} unit(s) — you can't dispense more.`;
+  }
+  return null;
+}
+
 export async function checkoutVisit(input: {
   visitId: ID;
   method: PaymentMethod;
@@ -1351,6 +1445,9 @@ export async function checkoutVisit(input: {
   if (items.length === 0 && outstanding.length === 0) {
     return { error: "The cart is empty — add at least one medicine." };
   }
+
+  const cartError = await checkPrescribedCart(input.visitId, items);
+  if (cartError) return { error: cartError };
 
   const medicines = await prisma.medicine.findMany({
     where: { id: { in: items.map((i) => i.medicineId) } },

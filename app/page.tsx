@@ -25,6 +25,14 @@ import {
 } from "lucide-react";
 import { BrandLogo } from "@/components/BrandLogo";
 import { DemoVideo } from "@/components/DemoVideo";
+import { MobileNav } from "@/components/MobileNav";
+
+const NAV_LINKS: [href: string, label: string][] = [
+  ["#services", "Services"],
+  ["#visit", "Your Visit"],
+  ["#demo", "Demo"],
+  ["#contact", "Contact"],
+];
 
 // The walkthrough that plays in the "See CarePharm in action" section.
 const DEMO_VIDEO_ID = "Z0E-YOhU7tE";
@@ -155,12 +163,7 @@ export default function LandingPage() {
           </div>
 
           <nav className="hidden items-center gap-7 text-sm font-medium text-zinc-500 sm:flex">
-            {[
-              ["#services", "Services"],
-              ["#visit", "Your Visit"],
-              ["#demo", "Demo"],
-              ["#contact", "Contact"],
-            ].map(([href, label]) => (
+            {NAV_LINKS.map(([href, label]) => (
               <a
                 key={href}
                 href={href}
@@ -188,6 +191,7 @@ export default function LandingPage() {
             >
               Staff sign in
             </Link>
+            <MobileNav links={NAV_LINKS} />
           </div>
         </div>
       </header>
@@ -259,7 +263,7 @@ export default function LandingPage() {
               {[
                 ["7", "days a week"],
                 ["6+", "departments"],
-                ["1", "patient record"],
+                ["1", "visit, start to finish"],
               ].map(([n, label]) => (
                 <div
                   key={label}
@@ -631,16 +635,7 @@ export default function LandingPage() {
             </span>
           </div>
           <p className="text-xs text-teal-300/50">
-            © {new Date().getFullYear()} CarePharm Clinic. Photos courtesy of{" "}
-            <a
-              href="https://unsplash.com"
-              className="underline hover:text-teal-300/80"
-              rel="noopener noreferrer"
-              target="_blank"
-            >
-              Unsplash
-            </a>
-            . Powered by{" "}
+            © {new Date().getFullYear()} CarePharm Clinic. Powered by{" "}
             <a
               href="https://nebtech.online"
               className="underline hover:text-teal-300/80"

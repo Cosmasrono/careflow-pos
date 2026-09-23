@@ -9,6 +9,9 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import { useClinic } from "@/lib/store";
 import { Card, PageHeader, cn, inputClass } from "@/components/ui";
+import { BranchOverview } from "@/components/BranchOverview";
+import { InventoryActivity } from "@/components/InventoryActivity";
+import { BRANCHES_ENABLED } from "@/lib/features";
 import {
   BarList,
   ChartCard,
@@ -23,6 +26,8 @@ import {
 } from "@/components/charts";
 import {
   LOCATION_LABELS,
+  clinicVisits,
+  isWalkIn,
   doctorMap,
   doctorName,
   formatDuration,
@@ -78,7 +83,7 @@ const PRESETS: { key: Preset; label: string }[] = [
   { key: "custom", label: "Custom" },
 ];
 
-const CHARGE_LABELS: Record<ChargeType | "unallocated", string> = {
+const CHARGE_LABELS: Record<ChargeType | "unallocated" | "walk-in", string> = {
   consultation: "Consultation",
   lab: "Laboratory",
   radiology: "Radiology",
@@ -86,6 +91,7 @@ const CHARGE_LABELS: Record<ChargeType | "unallocated", string> = {
   pharmacy: "Pharmacy",
   misc: "Sundry",
   unallocated: "Unallocated",
+  "walk-in": "Walk-in counter",
 };
 
 const METHOD_LABELS: Record<PaymentMethod, string> = {
@@ -142,7 +148,9 @@ function summarise(data: ClinicData, { from, to }: Range) {
       .map((payment) => ({ visit, payment })),
   );
   const revenue = takings.reduce((sum, t) => sum + t.payment.amount, 0);
-  const visits = data.visits.filter((v) => inRange(v.createdAt));
+  // Walk-in counter sales are in revenue above, but they aren't patient
+  // visits — counting them would inflate visits and shrink the average time.
+  const visits = clinicVisits(data).filter((v) => inRange(v.createdAt));
   const completed = visits.filter((v) => v.status === "completed");
   const durations = completed
     .map(visitDurationMs)
@@ -166,11 +174,20 @@ export default function Dashboard() {
     [preset, fromInput, toInput],
   );
 
+  // With several branches, say whose figures the detailed section shows.
+  const openBranches = data.branches.filter((b) => b.active);
+  const viewingLabel =
+    !BRANCHES_ENABLED || openBranches.length < 2
+      ? null
+      : data.viewBranchId
+        ? `${data.branches.find((b) => b.id === data.viewBranchId)?.name ?? "This branch"} in detail`
+        : "All branches combined";
+
   // The live board is deliberately outside the date filter — it answers "who is
   // in the building right now", which no period can change.
   const liveCounts = useMemo(() => {
     const counts = new Map<VisitLocation, number>();
-    for (const v of data.visits) {
+    for (const v of clinicVisits(data)) {
       const loc = visitLocation(data, v);
       counts.set(loc, (counts.get(loc) ?? 0) + 1);
     }
@@ -224,6 +241,11 @@ export default function Dashboard() {
         payment.method,
         (byMethod.get(payment.method) ?? 0) + payment.amount,
       );
+      // Counter sales get their own line rather than hiding inside "Pharmacy".
+      if (isWalkIn(visit)) {
+        byDepartment.set("walk-in", (byDepartment.get("walk-in") ?? 0) + payment.amount);
+        continue;
+      }
       const charges = new Map<string, Charge>(
         (visit.charges ?? []).map((c) => [c.id, c]),
       );
@@ -243,7 +265,7 @@ export default function Dashboard() {
     }
     const departments = [...byDepartment.entries()]
       .map(([key, value]) => ({
-        label: CHARGE_LABELS[key as ChargeType | "unallocated"] ?? key,
+        label: CHARGE_LABELS[key as keyof typeof CHARGE_LABELS] ?? key,
         value,
       }))
       .sort((a, b) => b.value - a.value);
@@ -440,7 +462,22 @@ export default function Dashboard() {
         </p>
       </section>
 
+      {/* --- every branch side by side (same period) ------------------------- */}
+      {BRANCHES_ENABLED && (
+        <div className="mt-6">
+          <BranchOverview range={range} />
+        </div>
+      )}
+
+      {/* --- inventory security: every stock change, flags, branch movement ---- */}
+      <div className="mt-6">
+        <InventoryActivity range={range} />
+      </div>
+
       {/* --- headline figures ----------------------------------------------- */}
+      {viewingLabel && (
+        <h2 className="mt-2 font-display text-lg font-semibold text-teal-950">{viewingLabel}</h2>
+      )}
       <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StatTile
           label="Revenue collected"

@@ -40,8 +40,8 @@ export function Button({
   ...props
 }: ButtonProps) {
   const base =
-    "inline-flex items-center justify-center gap-2 rounded-full font-medium transition-all active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2";
-  const sizes = { sm: "h-8 px-3.5 text-sm", md: "h-10 px-5 text-sm" };
+    "inline-flex items-center justify-center gap-2 rounded-xl font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2";
+  const sizes = { sm: "min-h-9 px-3.5 py-1.5 text-sm", md: "min-h-11 px-5 py-2.5 text-sm" };
   const variants = {
     primary:
       "bg-teal-700 text-white shadow-sm shadow-teal-950/20 hover:bg-teal-800",
@@ -69,7 +69,7 @@ export function Card({
   return (
     <div
       className={cn(
-        "rounded-2xl border border-teal-950/[0.07] bg-white p-4 shadow-[0_1px_2px_rgb(4_47_43/0.04),0_10px_26px_-16px_rgb(4_47_43/0.16)]",
+        "rounded-2xl border border-zinc-200/80 bg-white p-5 shadow-[0_2px_6px_-2px_rgb(4_47_43/0.06)]",
         className,
       )}
     >
@@ -106,12 +106,12 @@ export function PageHeader({
   action?: ReactNode;
 }) {
   return (
-    <div className="mb-4 flex flex-wrap items-end justify-between gap-2.5">
+    <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 className="font-display text-[1.8rem] font-semibold tracking-tight text-teal-950 sm:text-[2rem]">
+        <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 sm:text-3xl">
           {title}
         </h1>
-        {subtitle && <p className="mt-1 text-sm text-zinc-500">{subtitle}</p>}
+        {subtitle && <p className="mt-2 max-w-2xl text-sm leading-relaxed text-zinc-600">{subtitle}</p>}
       </div>
       {action}
     </div>

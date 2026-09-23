@@ -5,6 +5,14 @@ import { prisma } from "@/lib/prisma";
 import type { Role } from "@/lib/auth/roles";
 import { generateTempPassword, hashPassword } from "@/lib/auth/password";
 import { mpesaConfigured } from "@/lib/server/mpesa";
+import { type BranchContext, ensureBranchSetup, mapBranch } from "@/lib/server/branches";
+import {
+  type ChangeContext,
+  type InventoryEventType,
+  logInventoryEvent,
+  priceFlag,
+  stockFlag,
+} from "@/lib/server/inventory-log";
 import type {
   BillingMode,
   ChargeType,
@@ -19,6 +27,7 @@ import type {
   LabResult,
   Med,
   Medicine,
+  MedicineBatch,
   Order,
   OrderStatus,
   OrderType,
@@ -27,6 +36,7 @@ import type {
   PaymentMethod,
   Priority,
   ServiceItem,
+  Shift,
   Visit,
   VisitStatus,
   Vitals,
@@ -98,6 +108,16 @@ function mapVisit(v: VisitRow): Visit {
         }
       : undefined,
     saleItems: v.saleItems.length > 0 ? v.saleItems : undefined,
+    kind: v.kind === "walk-in" ? "walk-in" : undefined,
+    branchId: v.branchId ?? undefined,
+    walkIn: v.walkIn
+      ? {
+          customerName: v.walkIn.customerName ?? undefined,
+          customerPhone: v.walkIn.customerPhone ?? undefined,
+          prescriber: v.walkIn.prescriber ?? undefined,
+          prescriberFacility: v.walkIn.prescriberFacility ?? undefined,
+        }
+      : undefined,
     timeline: v.timeline.map((e) => ({
       status: e.status as VisitStatus,
       at: e.at.toISOString(),
@@ -113,8 +133,11 @@ function stage(status: VisitStatus) {
   return { push: { status, at: new Date() } };
 }
 
-function mapMedicine(m: MedicineRow): Medicine {
-  return {
+type BatchRow = Awaited<ReturnType<typeof prisma.medicineBatch.findFirstOrThrow>>;
+type ShiftRow = Awaited<ReturnType<typeof prisma.shift.findFirstOrThrow>>;
+
+function mapMedicine(m: MedicineRow, batches?: BatchRow[]): Medicine {
+  const base: Medicine = {
     id: m.id,
     name: m.name,
     strength: m.strength,
@@ -122,8 +145,172 @@ function mapMedicine(m: MedicineRow): Medicine {
     unitPrice: m.unitPrice,
     costPrice: m.costPrice,
     stock: m.stock,
+    requiresPrescription: m.requiresPrescription ?? false,
+    barcode: m.barcode ?? undefined,
+    genericName: m.genericName ?? undefined,
+    reorderLevel: m.reorderLevel ?? undefined,
+  };
+  // Medicines with no batches recorded yet fall back to the plain stock count.
+  if (!batches?.length) return base;
+  const now = Date.now();
+  let sellable = 0;
+  let expired = 0;
+  let nextExpiry: Date | null = null;
+  for (const b of batches) {
+    if (b.expiryDate && b.expiryDate.getTime() < now) {
+      expired += b.quantity;
+      continue;
+    }
+    sellable += b.quantity;
+    if (b.expiryDate && (!nextExpiry || b.expiryDate < nextExpiry)) nextExpiry = b.expiryDate;
+  }
+  return {
+    ...base,
+    sellable,
+    expired,
+    nextExpiry: nextExpiry ? nextExpiry.toISOString() : undefined,
   };
 }
+
+function mapBatch(b: BatchRow): MedicineBatch {
+  return {
+    id: b.id,
+    medicineId: b.medicineId,
+    batchNumber: b.batchNumber ?? undefined,
+    expiryDate: b.expiryDate ? b.expiryDate.toISOString() : undefined,
+    quantity: b.quantity,
+    costPrice: b.costPrice ?? undefined,
+    receivedAt: b.receivedAt.toISOString(),
+    receivedBy: b.receivedBy ?? undefined,
+    notes: b.notes ?? undefined,
+    branchId: b.branchId ?? undefined,
+  };
+}
+
+function mapShift(s: ShiftRow): Shift {
+  return {
+    id: s.id,
+    cashierId: s.cashierId,
+    cashierName: s.cashierName,
+    status: s.status as Shift["status"],
+    openedAt: s.openedAt.toISOString(),
+    closedAt: s.closedAt ? s.closedAt.toISOString() : undefined,
+    openingCash: s.openingCash,
+    openingNotes: s.openingNotes ?? undefined,
+    closingCashCounted: s.closingCashCounted ?? undefined,
+    closingNotes: s.closingNotes ?? undefined,
+    totalCashSales: s.totalCashSales,
+    totalMpesaSales: s.totalMpesaSales,
+    totalCardSales: s.totalCardSales,
+    expectedClosingCash: s.expectedClosingCash ?? undefined,
+    cashShortageOverage: s.cashShortageOverage ?? undefined,
+    mpesaVariance: s.mpesaVariance ?? undefined,
+  };
+}
+
+// --- batches (FEFO) ----------------------------------------------------------
+
+type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0] | typeof prisma;
+
+/** Move one branch's stock of a medicine by `delta`, keeping the catalog's
+ *  all-branch total in step. Every stock change goes through here — and it
+ *  can't be called without saying what kind of change it is and who made
+ *  it, because it writes the inventory audit row in the same transaction. */
+async function adjustBranchStock(
+  tx: Tx,
+  medicineId: ID,
+  branchId: ID,
+  delta: number,
+  log: { type: InventoryEventType } & ChangeContext,
+) {
+  if (delta === 0) return;
+  const row = await tx.medicineStock.upsert({
+    where: { medicineId_branchId: { medicineId, branchId } },
+    update: { quantity: { increment: delta } },
+    create: { medicineId, branchId, quantity: delta },
+  });
+  const med = await tx.medicine.update({
+    where: { id: medicineId },
+    data: { stock: { increment: delta } },
+    select: { name: true, strength: true },
+  });
+  await logInventoryEvent(tx, {
+    ...log,
+    medicineId,
+    medicineName: `${med.name} ${med.strength}`.trim(),
+    branchId,
+    quantity: delta,
+    stockAfter: row.quantity,
+    flagReason: stockFlag(log.type, delta, row.quantity - delta),
+  });
+}
+
+/** A branch's current count of each of these medicines. */
+async function branchStockOf(medicineIds: ID[], branchId: ID): Promise<Map<ID, number>> {
+  const rows = await prisma.medicineStock.findMany({
+    where: { branchId, medicineId: { in: medicineIds } },
+  });
+  return new Map(rows.map((r) => [r.medicineId, r.quantity]));
+}
+
+/** Every write to the database is a round trip to Atlas, so the default 5 s
+ *  interactive-transaction budget runs out on a multi-item sale. Reads are
+ *  done before the transaction starts; this is headroom for the writes. */
+const SALE_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
+
+/** Thrown inside a sale's transaction when a batch changed since the sale was
+ *  planned (another till sold from it) — the whole sale rolls back. */
+class StockChangedError extends Error {}
+
+type FefoTake = { batchId: ID; take: number };
+
+/** Plan an earliest-expiry-first draw-down for a cart. Done before the
+ *  transaction so the transaction itself only writes. Medicines with no
+ *  batches recorded produce no takes (they sell off the plain count). */
+async function planFefo(
+  items: { medicineId: ID; quantity: number }[],
+  branchId: ID,
+): Promise<FefoTake[]> {
+  const batches = await prisma.medicineBatch.findMany({
+    where: {
+      branchId, // only this branch's shelf
+      medicineId: { in: [...new Set(items.map((i) => i.medicineId))] },
+      quantity: { gt: 0 },
+      OR: [{ expiryDate: null }, { expiryDate: { gte: new Date() } }],
+    },
+    orderBy: [{ expiryDate: "asc" }, { receivedAt: "asc" }],
+  });
+  const left = new Map(batches.map((b) => [b.id, b.quantity]));
+  const plan: FefoTake[] = [];
+  for (const item of items) {
+    let remaining = item.quantity;
+    for (const b of batches) {
+      if (remaining <= 0) break;
+      if (b.medicineId !== item.medicineId) continue;
+      const take = Math.min(left.get(b.id) ?? 0, remaining);
+      if (take <= 0) continue;
+      left.set(b.id, (left.get(b.id) ?? 0) - take);
+      plan.push({ batchId: b.id, take });
+      remaining -= take;
+    }
+  }
+  return plan;
+}
+
+/** Apply a FEFO plan inside the sale's transaction. Each decrement only goes
+ *  through if the batch still holds enough, so two tills can never draw the
+ *  same units down twice — if one lost the race, its sale rolls back. */
+async function applyFefo(tx: Tx, plan: FefoTake[]) {
+  for (const { batchId, take } of plan) {
+    const r = await tx.medicineBatch.updateMany({
+      where: { id: batchId, quantity: { gte: take } },
+      data: { quantity: { decrement: take } },
+    });
+    if (r.count !== 1) throw new StockChangedError();
+  }
+}
+
+const STOCK_CHANGED = "Stock changed while this sale was being recorded — nothing was charged to stock. Please try again.";
 
 type ExpenseRow = Awaited<ReturnType<typeof prisma.expense.findFirstOrThrow>>;
 
@@ -354,6 +541,10 @@ export async function getClinicData(opts?: {
    *  tables — doctors, medicines, catalog, settings, expenses, cash counts —
    *  always come in full, so deletions and edits there need no tracking. */
   since?: Date;
+  /** The signed-in user, so their open till session comes with the data. */
+  userId?: ID;
+  /** Which branch to show (see branchContext). Omitted = every branch. */
+  branch?: BranchContext;
 }): Promise<ClinicData> {
   // Taken before querying. The cursor handed back is a little earlier still,
   // so a write that lands mid-query (or on a server with a slightly skewed
@@ -362,6 +553,9 @@ export async function getClinicData(opts?: {
   const startedAt = Date.now();
   const since = opts?.since;
   const changed = since ? { updatedAt: { gt: since } } : {};
+  // One branch's queue, lab, pharmacy and stock — or every branch's (admins).
+  const view = opts?.branch?.viewBranchId ?? null;
+  const inBranch = view ? { branchId: view } : {};
   const [
     allDoctors,
     absent,
@@ -374,19 +568,37 @@ export async function getClinicData(opts?: {
     expenses,
     cashCounts,
     mpesaTxns,
+    batches,
+    myShift,
+    shifts,
+    branches,
+    branchStock,
+    transfers,
   ] = await Promise.all([
     prisma.user.findMany({
-      where: { role: "doctor", active: true },
+      where: {
+        role: "doctor",
+        active: true,
+        // A doctor with no branch covers every branch.
+        ...(view && {
+          OR: [{ branchId: view }, { branchId: null }, { branchId: { isSet: false } }],
+        }),
+      },
       orderBy: { name: "asc" },
     }),
     absentUserIds(),
     // Patients are never edited after registration, so creation time suffices.
+    // The shared walk-in record isn't a patient — keep it out of patient
+    // lists, search and counts. Its counter sales still arrive as visits.
     prisma.patient.findMany({
-      where: since ? { createdAt: { gt: since } } : {},
+      where: {
+        mrn: { not: WALK_IN_MRN },
+        ...(since && { createdAt: { gt: since } }),
+      },
       orderBy: { createdAt: "asc" },
     }),
-    prisma.visit.findMany({ where: changed, orderBy: { createdAt: "asc" } }),
-    prisma.order.findMany({ where: changed, orderBy: { createdAt: "asc" } }),
+    prisma.visit.findMany({ where: { ...changed, ...inBranch }, orderBy: { createdAt: "asc" } }),
+    prisma.order.findMany({ where: { ...changed, ...inBranch }, orderBy: { createdAt: "asc" } }),
     prisma.medicine.findMany({ orderBy: { name: "asc" } }),
     prisma.serviceItem.findMany({
       where: { active: true },
@@ -402,7 +614,39 @@ export async function getClinicData(opts?: {
     opts?.includeFinance
       ? prisma.mpesaTransaction.findMany({ where: changed, orderBy: { createdAt: "desc" } })
       : Promise.resolve([]),
+    // Only stock still on the shelf — emptied batches are history.
+    prisma.medicineBatch.findMany({
+      where: { quantity: { gt: 0 }, ...inBranch },
+      orderBy: [{ expiryDate: "asc" }, { receivedAt: "asc" }],
+    }),
+    opts?.userId
+      ? prisma.shift.findFirst({ where: { cashierId: opts.userId, status: "open" } })
+      : Promise.resolve(null),
+    // Recently closed tills, for the manager's reconciliation view.
+    opts?.includeFinance
+      ? prisma.shift.findMany({
+          where: { status: { not: "open" }, ...inBranch },
+          orderBy: { closedAt: "desc" },
+          take: 50,
+        })
+      : Promise.resolve([]),
+    prisma.branch.findMany({ orderBy: [{ isMain: "desc" }, { name: "asc" }] }),
+    // This branch's own counts; the catalog total covers "all branches".
+    view ? prisma.medicineStock.findMany({ where: { branchId: view } }) : Promise.resolve([]),
+    prisma.stockTransfer.findMany({
+      where: view ? { OR: [{ fromBranchId: view }, { toBranchId: view }] } : {},
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    }),
   ]);
+  const stockHere = new Map(branchStock.map((s) => [s.medicineId, s.quantity]));
+
+  const batchesByMedicine = new Map<string, BatchRow[]>();
+  for (const b of batches) {
+    const list = batchesByMedicine.get(b.medicineId);
+    if (list) list.push(b);
+    else batchesByMedicine.set(b.medicineId, [b]);
+  }
 
   // Staff away today (approved leave/excuse) are not offered for assignment.
   const doctors = allDoctors.filter((d) => !absent.has(d.id));
@@ -412,7 +656,29 @@ export async function getClinicData(opts?: {
     patients: patients.map(mapPatient),
     visits: visits.map(mapVisit),
     orders: orders.map(mapOrder),
-    medicines: medicines.map(mapMedicine),
+    medicines: medicines.map((m) =>
+      mapMedicine(
+        // In one branch's view, "stock" means that branch's shelf.
+        view ? { ...m, stock: stockHere.get(m.id) ?? 0 } : m,
+        batchesByMedicine.get(m.id),
+      ),
+    ),
+    batches: batches.map(mapBatch),
+    branches: branches.map(mapBranch),
+    viewBranchId: view,
+    canSwitchBranch: opts?.branch?.canSwitch ?? false,
+    transfers: transfers.map((t) => ({
+      id: t.id,
+      medicineId: t.medicineId,
+      fromBranchId: t.fromBranchId,
+      toBranchId: t.toBranchId,
+      quantity: t.quantity,
+      notes: t.notes ?? undefined,
+      byName: t.byName ?? undefined,
+      createdAt: t.createdAt.toISOString(),
+    })),
+    myShift: myShift ? mapShift(myShift) : null,
+    shifts: shifts.map(mapShift),
     serviceCatalog: serviceCatalog.map(mapServiceItem),
     settings,
     expenses: expenses.map(mapExpense),
@@ -455,6 +721,7 @@ export async function registerPatient(input: {
   phone: string;
   assignedDoctorId?: ID;
   registeredById?: ID; // stamped from the session by the API route
+  branchId?: ID; // stamped from the session: where the patient checked in
 }) {
   const away = await doctorAbsentError(input.assignedDoctorId);
   if (away) return { error: away };
@@ -471,7 +738,8 @@ export async function registerPatient(input: {
     };
   }
 
-  const count = await prisma.patient.count();
+  // Real patients only — the shared walk-in record must not shift numbering.
+  const count = await prisma.patient.count({ where: { mrn: { startsWith: "P-" } } });
   const mrn = `P-${String(count + 1).padStart(4, "0")}`;
   const patient = await prisma.patient.create({
     data: {
@@ -491,6 +759,7 @@ export async function registerPatient(input: {
       vitals: EMPTY_VITALS,
       complaint: "",
       assignedDoctorId: input.assignedDoctorId || null,
+      branchId: input.branchId ?? (await ensureBranchSetup()),
       ...(await openingVisitState()),
     },
   });
@@ -499,6 +768,7 @@ export async function registerPatient(input: {
 export async function startVisit(input: {
   patientId: ID;
   assignedDoctorId?: ID;
+  branchId?: ID; // stamped from the session: where the patient checked in
 }) {
   const away = await doctorAbsentError(input.assignedDoctorId);
   if (away) return { error: away };
@@ -508,7 +778,7 @@ export async function startVisit(input: {
     where: { patientId: input.patientId, status: { not: "completed" } },
   });
   if (open) {
-    return { error: "This patient already has an active visit." };
+    return { error: "This patient already has an active visit (it may be at another branch)." };
   }
 
   await prisma.visit.create({
@@ -517,6 +787,7 @@ export async function startVisit(input: {
       vitals: EMPTY_VITALS,
       complaint: "",
       assignedDoctorId: input.assignedDoctorId || null,
+      branchId: input.branchId ?? (await ensureBranchSetup()),
       ...(await openingVisitState()),
     },
   });
@@ -562,6 +833,8 @@ export interface StaffUser {
   name: string;
   role: Role;
   active: boolean;
+  /** Where they work; null = every branch (admins) / main (other staff). */
+  branchId: ID | null;
   createdAt: string;
 }
 
@@ -573,8 +846,19 @@ function mapUser(u: UserRow): StaffUser {
     name: u.name,
     role: u.role as Role,
     active: u.active,
+    branchId: u.branchId ?? null,
     createdAt: u.createdAt.toISOString(),
   };
+}
+
+/** A branch id from the admin's user form: empty = none (every branch). */
+async function validBranchId(raw: unknown): Promise<{ error: string } | { branchId: ID | null }> {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  if (!id) return { branchId: null };
+  const branch = await prisma.branch.findUnique({ where: { id } });
+  if (!branch) return { error: "That branch no longer exists." };
+  if (!branch.active) return { error: `${branch.name} is closed — pick an open branch.` };
+  return { branchId: id };
 }
 
 /** Normalises an email for storage/lookup; returns null when blank. */
@@ -644,11 +928,14 @@ export async function createUser(input: {
   name: string;
   role: Role;
   password?: string;
+  branchId?: string;
 }): Promise<{ error: string } | { user: StaffUser; tempPassword: string }> {
   const username = input.username.trim().toLowerCase();
   if (!username || !input.name.trim()) {
     return { error: "Username and name are required." };
   }
+  const branch = await validBranchId(input.branchId);
+  if ("error" in branch) return branch;
   const existing = await prisma.user.findUnique({ where: { username } });
   if (existing) return { error: "That username is already taken." };
 
@@ -677,6 +964,7 @@ export async function createUser(input: {
       role: input.role,
       passwordHash: await hashPassword(bootstrapPassword),
       active: true,
+      branchId: branch.branchId,
     },
   });
   return { user: mapUser(user), tempPassword: bootstrapPassword };
@@ -688,13 +976,20 @@ export async function updateUser(input: {
   active?: boolean;
   password?: string;
   email?: string;
+  branchId?: string; // "" = no branch (every branch for admins)
 }): Promise<{ error: string } | { user: StaffUser }> {
   const data: {
     role?: string;
     active?: boolean;
     passwordHash?: string;
     email?: string | null;
+    branchId?: string | null;
   } = {};
+  if (input.branchId !== undefined) {
+    const branch = await validBranchId(input.branchId);
+    if ("error" in branch) return branch;
+    data.branchId = branch.branchId;
+  }
   if (input.role) data.role = input.role;
   if (typeof input.active === "boolean") data.active = input.active;
   if (input.password) data.passwordHash = await hashPassword(input.password);
@@ -800,6 +1095,13 @@ export async function addMedicine(input: {
   unitPrice: number;
   costPrice?: number;
   stock: number;
+  requiresPrescription?: boolean;
+  genericName?: string;
+  barcode?: string;
+  reorderLevel?: number;
+  branchId?: ID; // stamped from the session: whose shelf the opening stock is on
+  changedBy?: string; // stamped from the session, for the inventory log
+  changedById?: ID;
 }): Promise<{ error: string } | void> {
   const name = input.name?.trim();
   const strength = input.strength?.trim() ?? "";
@@ -829,8 +1131,35 @@ export async function addMedicine(input: {
     };
   }
 
-  await prisma.medicine.create({
-    data: { name, strength, form, unitPrice, costPrice, stock },
+  const created = await prisma.medicine.create({
+    data: {
+      name,
+      strength,
+      form,
+      unitPrice,
+      costPrice,
+      stock: 0, // set through the branch below, so the two never disagree
+      requiresPrescription: input.requiresPrescription === true,
+      genericName: cleanText(input.genericName, 120),
+      barcode: cleanText(input.barcode, 60),
+      ...(input.reorderLevel !== undefined && {
+        reorderLevel: Math.max(0, Math.round(Number(input.reorderLevel) || 0)),
+      }),
+    },
+  });
+  const branchId = input.branchId ?? (await ensureBranchSetup());
+  const by = { byName: input.changedBy, byId: input.changedById };
+  // Opening stock sits on the shelf of the branch adding the medicine.
+  await adjustBranchStock(prisma, created.id, branchId, stock, { type: "opening", ...by });
+  // The catalog entry itself is part of the trail too (price it started at).
+  await logInventoryEvent(prisma, {
+    type: "edit",
+    medicineId: created.id,
+    medicineName: `${name} ${strength}`.trim(),
+    branchId,
+    details: `Added to catalog at KSh ${unitPrice} (cost ${costPrice})`,
+    flagReason: unitPrice < costPrice ? `Selling price below cost (KSh ${unitPrice} < ${costPrice})` : null,
+    ...by,
   });
 }
 
@@ -842,15 +1171,37 @@ export async function updateMedicine(input: {
   unitPrice?: number;
   costPrice?: number;
   stock?: number;
+  requiresPrescription?: boolean;
+  genericName?: string;
+  barcode?: string;
+  reorderLevel?: number;
+  branchId?: ID; // stamped from the session: whose shelf a stock count sets
+  changedBy?: string; // stamped from the session, for the inventory log
+  changedById?: ID;
 }): Promise<{ error: string } | void> {
+  const before = await prisma.medicine.findUnique({ where: { id: input.id } });
+  if (!before) return { error: "That medicine is no longer in the catalog." };
   const data: {
     name?: string;
     strength?: string;
     form?: string;
     unitPrice?: number;
     costPrice?: number;
-    stock?: number;
+    requiresPrescription?: boolean;
+    genericName?: string | null;
+    barcode?: string | null;
+    reorderLevel?: number | null;
   } = {};
+  if (input.requiresPrescription !== undefined) {
+    data.requiresPrescription = input.requiresPrescription === true;
+  }
+  if (input.genericName !== undefined) data.genericName = cleanText(input.genericName, 120);
+  if (input.barcode !== undefined) data.barcode = cleanText(input.barcode, 60);
+  if (input.reorderLevel !== undefined) {
+    const level = Math.round(Number(input.reorderLevel));
+    if (!Number.isFinite(level) || level < 0) return { error: "Reorder level must be zero or more." };
+    data.reorderLevel = level;
+  }
 
   if (input.name !== undefined) {
     const name = input.name.trim();
@@ -879,15 +1230,79 @@ export async function updateMedicine(input: {
     }
     data.costPrice = costPrice;
   }
+  // A stock count sets this branch's shelf; the all-branch total follows.
+  let stockDelta = 0;
+  let stockBefore = 0;
+  let branchId: ID | undefined;
   if (input.stock !== undefined) {
     const stock = Math.round(Number(input.stock));
     if (!Number.isFinite(stock) || stock < 0) {
       return { error: "Stock must be zero or more." };
     }
-    data.stock = stock;
+    branchId = input.branchId ?? (await ensureBranchSetup());
+    stockBefore = (await branchStockOf([input.id], branchId)).get(input.id) ?? 0;
+    stockDelta = stock - stockBefore;
   }
-  if (Object.keys(data).length === 0) return;
-  await prisma.medicine.update({ where: { id: input.id }, data });
+
+  // What actually changed, in words, for the inventory log.
+  const changes: string[] = [];
+  const said = (label: string, from: unknown, to: unknown) => {
+    if (to !== undefined && String(from ?? "") !== String(to ?? "")) {
+      changes.push(`${label} ${from ?? "—"} → ${to ?? "—"}`);
+    }
+  };
+  said("Name", before.name, data.name);
+  said("Strength", before.strength, data.strength);
+  said("Form", before.form, data.form);
+  said("Cost KSh", before.costPrice, data.costPrice);
+  said("Generic", before.genericName, data.genericName);
+  said("Barcode", before.barcode, data.barcode);
+  said("Reorder level", before.reorderLevel, data.reorderLevel);
+  const rxRemoved = before.requiresPrescription === true && data.requiresPrescription === false;
+  said("Prescription only", before.requiresPrescription ? "yes" : "no", data.requiresPrescription === undefined ? undefined : data.requiresPrescription ? "yes" : "no");
+  const priceChanged = data.unitPrice !== undefined && data.unitPrice !== before.unitPrice;
+
+  const by = { byName: input.changedBy, byId: input.changedById };
+  const medicineName = `${data.name ?? before.name} ${data.strength ?? before.strength}`.trim();
+  const logBranch = branchId ?? input.branchId ?? null;
+
+  await prisma.$transaction(async (tx) => {
+    if (Object.keys(data).length > 0) {
+      await tx.medicine.update({ where: { id: input.id }, data });
+    }
+    // Price changes are logged on their own so price cuts stand out.
+    if (priceChanged) {
+      await logInventoryEvent(tx, {
+        type: "price",
+        medicineId: input.id,
+        medicineName,
+        branchId: logBranch,
+        details: `Price KSh ${before.unitPrice} → ${data.unitPrice}`,
+        flagReason: priceFlag(before.unitPrice, data.unitPrice!, data.costPrice ?? before.costPrice),
+        ...by,
+      });
+    }
+    if (changes.length > 0) {
+      await logInventoryEvent(tx, {
+        type: "edit",
+        medicineId: input.id,
+        medicineName,
+        branchId: logBranch,
+        details: changes.join(" · "),
+        // Dropping the prescription requirement lets the counter sell it
+        // freely — always worth a second look.
+        flagReason: rxRemoved ? "Prescription requirement removed" : null,
+        ...by,
+      });
+    }
+    if (branchId && stockDelta !== 0) {
+      await adjustBranchStock(tx, input.id, branchId, stockDelta, {
+        type: "adjust",
+        details: `Count set ${stockBefore} → ${stockBefore + stockDelta}`,
+        ...by,
+      });
+    }
+  }, SALE_TX_OPTIONS);
 }
 
 export async function importMedicines(input: {
@@ -900,10 +1315,20 @@ export async function importMedicines(input: {
     stock: number;
   }[];
   mode?: "add_or_update" | "add_only" | "restock_only";
+  branchId?: ID; // stamped from the session: whose shelf the stock lands on
+  changedBy?: string; // stamped from the session, for the inventory log
+  changedById?: ID;
 }): Promise<{ added: number; updated: number; error?: string }> {
   if (!Array.isArray(input.items) || input.items.length === 0) {
     return { added: 0, updated: 0, error: "No items provided in import list." };
   }
+  const branchId = input.branchId ?? (await ensureBranchSetup());
+  const log = {
+    type: "import" as const,
+    byName: input.changedBy,
+    byId: input.changedById,
+    reference: "Bulk import",
+  };
 
   let added = 0;
   let updated = 0;
@@ -927,27 +1352,31 @@ export async function importMedicines(input: {
 
     if (existing) {
       if (mode === "add_only") continue;
+      const newPrice = unitPrice > 0 ? unitPrice : existing.unitPrice;
+      const newCost = costPrice > 0 ? costPrice : existing.costPrice;
       await prisma.medicine.update({
         where: { id: existing.id },
-        data: {
-          stock: existing.stock + stockQty,
-          unitPrice: unitPrice > 0 ? unitPrice : existing.unitPrice,
-          costPrice: costPrice > 0 ? costPrice : existing.costPrice,
-        },
+        data: { unitPrice: newPrice, costPrice: newCost },
       });
+      if (newPrice !== existing.unitPrice) {
+        await logInventoryEvent(prisma, {
+          ...log,
+          type: "price",
+          medicineId: existing.id,
+          medicineName: `${existing.name} ${existing.strength}`.trim(),
+          branchId,
+          details: `Price KSh ${existing.unitPrice} → ${newPrice} (bulk import)`,
+          flagReason: priceFlag(existing.unitPrice, newPrice, newCost),
+        });
+      }
+      await adjustBranchStock(prisma, existing.id, branchId, stockQty, log);
       updated++;
     } else {
       if (mode === "restock_only") continue;
-      await prisma.medicine.create({
-        data: {
-          name,
-          strength,
-          form,
-          unitPrice,
-          costPrice,
-          stock: stockQty,
-        },
+      const created = await prisma.medicine.create({
+        data: { name, strength, form, unitPrice, costPrice, stock: 0 },
       });
+      await adjustBranchStock(prisma, created.id, branchId, stockQty, log);
       added++;
     }
   }
@@ -992,6 +1421,7 @@ export async function addServiceOrder(input: {
   await prisma.order.create({
     data: {
       visitId: input.visitId,
+      branchId: visit.branchId, // the lab at the patient's branch runs it
       type: item.orderType,
       title: item.name,
       instructions: input.instructions?.trim() || null,
@@ -1039,6 +1469,7 @@ export async function addServiceOrders(input: {
   await prisma.order.createMany({
     data: items.map((item) => ({
       visitId: input.visitId,
+      branchId: visit.branchId, // the lab at the patient's branch runs it
       type: item.orderType,
       title: item.name,
       instructions: input.instructions?.trim() || null,
@@ -1181,10 +1612,14 @@ export async function addPrescription(input: {
   if (lines.length === 0) return { error: "Add at least one medicine." };
   // The pharmacy dispenses exactly what is written here, so every line must
   // name a real catalog item and a whole-unit quantity.
-  const catalog = await prisma.medicine.findMany({
-    where: { id: { in: lines.map((m) => m.medicineId ?? "").filter(Boolean) } },
-    select: { id: true },
-  });
+  const [catalog, visit] = await Promise.all([
+    prisma.medicine.findMany({
+      where: { id: { in: lines.map((m) => m.medicineId ?? "").filter(Boolean) } },
+      select: { id: true },
+    }),
+    prisma.visit.findUnique({ where: { id: input.visitId }, select: { branchId: true } }),
+  ]);
+  if (!visit) return { error: "Visit not found." };
   const known = new Set(catalog.map((m) => m.id));
   for (const m of lines) {
     if (!m.medicineId || !known.has(m.medicineId)) {
@@ -1207,6 +1642,7 @@ export async function addPrescription(input: {
   await prisma.order.create({
     data: {
       visitId: input.visitId,
+      branchId: visit.branchId, // dispensed by the patient's branch pharmacy
       type: "prescription",
       title: "Prescription",
       status: "requested",
@@ -1406,12 +1842,132 @@ export async function checkPrescribedCart(
   return null;
 }
 
+type SaleLine = {
+  medicineId: ID;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  unitCost: number;
+};
+
+/** Price a cart from the catalog (never the client) and check stock — both the
+ *  plain count and, where batches exist, that enough of it is still in date.
+ *  Also reports which lines are prescription-only, for the walk-in counter. */
+async function priceCart(
+  items: { medicineId: ID; quantity: number }[],
+  branchId: ID, // stock is checked on this branch's shelf
+): Promise<
+  | { error: string }
+  | { saleItems: SaleLine[]; pharmacyCharges: ChargeRow[]; prescriptionOnly: string[] }
+> {
+  const medicineIds = items.map((i) => i.medicineId);
+  const [medicines, batches, onShelf] = await Promise.all([
+    prisma.medicine.findMany({ where: { id: { in: medicineIds } } }),
+    prisma.medicineBatch.findMany({
+      where: { branchId, medicineId: { in: medicineIds }, quantity: { gt: 0 } },
+    }),
+    branchStockOf(medicineIds, branchId),
+  ]);
+  const byId = new Map(medicines.map((m) => [m.id, m]));
+  // Units in date per medicine, and whether this medicine uses batches at all.
+  const now = Date.now();
+  const inDate = new Map<ID, number>();
+  const batched = new Set<ID>();
+  for (const b of batches) {
+    batched.add(b.medicineId);
+    if (b.expiryDate && b.expiryDate.getTime() < now) continue;
+    inDate.set(b.medicineId, (inDate.get(b.medicineId) ?? 0) + b.quantity);
+  }
+
+  const saleItems: SaleLine[] = [];
+  const prescriptionOnly: string[] = [];
+  for (const item of items) {
+    const med = byId.get(item.medicineId);
+    if (!med) return { error: "A carted medicine no longer exists." };
+    const here = onShelf.get(med.id) ?? 0;
+    if (here < item.quantity) {
+      return {
+        error: `Not enough ${med.name} ${med.strength} at this branch (${here} left).`,
+      };
+    }
+    // Expired stock is never sold. Medicines with no batches recorded yet keep
+    // working off the plain count, so nothing breaks before batches are used.
+    if (batched.has(med.id)) {
+      const sellable = inDate.get(med.id) ?? 0;
+      if (sellable < item.quantity) {
+        return {
+          error: `Only ${sellable} unexpired unit(s) of ${med.name} ${med.strength} can be sold (${here - sellable} expired and blocked).`,
+        };
+      }
+    }
+    const name = `${med.name} ${med.strength}`.trim();
+    if (med.requiresPrescription) prescriptionOnly.push(name);
+    saleItems.push({
+      medicineId: med.id,
+      name,
+      quantity: item.quantity,
+      unitPrice: med.unitPrice,
+      unitCost: med.costPrice,
+    });
+  }
+  // One charge per sale line, settled by this same payment — so a receipt and
+  // the visit's bill always tell the same story.
+  const pharmacyCharges = saleItems.map((i) =>
+    newCharge(
+      "pharmacy",
+      i.quantity > 1 ? `${i.name} × ${i.quantity}` : i.name,
+      i.quantity * i.unitPrice,
+    ),
+  );
+  return { saleItems, pharmacyCharges, prescriptionOnly };
+}
+
+/** With Daraja configured, an M-Pesa sale must point at a transaction we
+ *  actually saw succeed, for the same amount. `reference` is the
+ *  CheckoutRequestID from the STK push; the receipt becomes the reference.
+ *  The transaction is tied to `visitId` so it can't pay for a second sale. */
+async function claimMpesa(
+  method: PaymentMethod,
+  rawReference: string | undefined,
+  total: number,
+  visitId: ID,
+): Promise<{ error: string } | { reference: string | undefined }> {
+  const reference = rawReference?.trim() || undefined;
+  if (method !== "mpesa" || !mpesaConfigured()) return { reference };
+  const tx = reference
+    ? await prisma.mpesaTransaction.findUnique({
+        where: { checkoutRequestId: reference },
+      })
+    : null;
+  if (!tx) {
+    return { error: "Send the M-Pesa request and wait for it to confirm." };
+  }
+  if (tx.status !== "success") {
+    return { error: "The M-Pesa payment has not been confirmed yet." };
+  }
+  if (tx.amount !== Math.max(1, Math.round(total))) {
+    return {
+      error:
+        "The bill changed after the M-Pesa request. Send a new payment request.",
+    };
+  }
+  if (tx.visitId && tx.visitId !== visitId) {
+    return { error: "That M-Pesa payment was used for another sale." };
+  }
+  await prisma.mpesaTransaction.update({
+    where: { checkoutRequestId: tx.checkoutRequestId },
+    data: { visitId },
+  });
+  return { reference: tx.receipt ?? tx.checkoutRequestId };
+}
+
 export async function checkoutVisit(input: {
   visitId: ID;
   method: PaymentMethod;
   reference?: string;
   items: { medicineId: ID; quantity: number }[];
   takenBy?: string;
+  takenByUserId?: ID; // stamped from the session, to find the open till
 }): Promise<{ error: string } | { payment: Payment }> {
   const items = (input.items ?? []).map((i) => ({
     medicineId: i.medicineId,
@@ -1449,77 +2005,17 @@ export async function checkoutVisit(input: {
   const cartError = await checkPrescribedCart(input.visitId, items);
   if (cartError) return { error: cartError };
 
-  const medicines = await prisma.medicine.findMany({
-    where: { id: { in: items.map((i) => i.medicineId) } },
-  });
-  const byId = new Map(medicines.map((m) => [m.id, m]));
-
-  const saleItems: {
-    medicineId: ID;
-    name: string;
-    quantity: number;
-    unitPrice: number;
-    unitCost: number;
-  }[] = [];
-  for (const item of items) {
-    const med = byId.get(item.medicineId);
-    if (!med) return { error: "A carted medicine no longer exists." };
-    if (med.stock < item.quantity) {
-      return {
-        error: `Not enough ${med.name} ${med.strength} in stock (${med.stock} left).`,
-      };
-    }
-    saleItems.push({
-      medicineId: med.id,
-      name: `${med.name} ${med.strength}`.trim(),
-      quantity: item.quantity,
-      unitPrice: med.unitPrice,
-      unitCost: med.costPrice,
-    });
-  }
-  // One charge per sale line, settled by this same payment — so a receipt and
-  // the visit's bill always tell the same story.
-  const pharmacyCharges = saleItems.map((i) =>
-    newCharge(
-      "pharmacy",
-      i.quantity > 1 ? `${i.name} × ${i.quantity}` : i.name,
-      i.quantity * i.unitPrice,
-    ),
-  );
+  // The medicine leaves the shelf of the branch the patient is at.
+  const branchId = visit.branchId ?? (await ensureBranchSetup());
+  const priced = await priceCart(items, branchId);
+  if ("error" in priced) return priced;
+  const { saleItems, pharmacyCharges } = priced;
   const settling = [...outstanding, ...pharmacyCharges];
   const total = totalOf(settling);
 
-  // With Daraja configured, an M-Pesa checkout must point at a transaction we
-  // actually saw succeed, for the same amount. `reference` is the
-  // CheckoutRequestID from the STK push; the receipt becomes the reference.
-  let reference = input.reference?.trim() || undefined;
-  if (input.method === "mpesa" && mpesaConfigured()) {
-    const tx = reference
-      ? await prisma.mpesaTransaction.findUnique({
-          where: { checkoutRequestId: reference },
-        })
-      : null;
-    if (!tx) {
-      return { error: "Send the M-Pesa request and wait for it to confirm." };
-    }
-    if (tx.status !== "success") {
-      return { error: "The M-Pesa payment has not been confirmed yet." };
-    }
-    if (tx.amount !== Math.max(1, Math.round(total))) {
-      return {
-        error:
-          "The bill changed after the M-Pesa request. Send a new payment request.",
-      };
-    }
-    if (tx.visitId && tx.visitId !== input.visitId) {
-      return { error: "That M-Pesa payment was used for another visit." };
-    }
-    await prisma.mpesaTransaction.update({
-      where: { checkoutRequestId: tx.checkoutRequestId },
-      data: { visitId: input.visitId },
-    });
-    reference = tx.receipt ?? tx.checkoutRequestId;
-  }
+  const claim = await claimMpesa(input.method, input.reference, total, input.visitId);
+  if ("error" in claim) return claim;
+  const reference = claim.reference;
 
   // One transaction: a failure mid-way must not leave stock decremented
   // without the visit closed (or vice versa), or a retry would sell twice.
@@ -1531,23 +2027,36 @@ export async function checkoutVisit(input: {
     paymentId,
     paidAt,
   );
-  await prisma.$transaction([
-    ...items.map((item) =>
-      prisma.medicine.update({
-        where: { id: item.medicineId },
-        data: { stock: { decrement: item.quantity } },
-      }),
-    ),
-    prisma.order.updateMany({
+  // Reads happen before the transaction; inside it there are only writes.
+  const [shift, fefo] = await Promise.all([
+    openShiftOf(input.takenByUserId),
+    planFefo(items, branchId),
+  ]);
+  try {
+  await prisma.$transaction(async (tx) => {
+    for (const item of items) {
+      await adjustBranchStock(tx, item.medicineId, branchId, -item.quantity, {
+        type: "sale",
+        details: "In-house pharmacy (clinic patient)",
+        reference: `Visit ${input.visitId}`,
+        byName: input.takenBy,
+        byId: input.takenByUserId,
+      });
+    }
+    // Clear the earliest-expiring batches first.
+    await applyFefo(tx, fefo);
+    await tx.order.updateMany({
       where: { visitId: input.visitId, type: "prescription" },
       data: { status: "completed", completedAt: new Date() },
-    }),
-    prisma.visit.update({
+    });
+    if (shift) await addToShift(tx, shift.id, input.method, total);
+    await tx.visit.update({
       where: { id: input.visitId },
       data: {
         status: "completed",
         timeline: stage("completed"),
         saleItems,
+        shiftId: shift?.id ?? null,
         charges: { set: charges },
         payments: {
           push: {
@@ -1571,13 +2080,493 @@ export async function checkoutVisit(input: {
           },
         },
       },
-    }),
-  ]);
+    });
+  }, SALE_TX_OPTIONS);
+  } catch (err) {
+    if (err instanceof StockChangedError) return { error: STOCK_CHANGED };
+    throw err;
+  }
   return {
     payment: {
       amount: total,
       method: input.method,
       reference,
+      paidAt: paidAt.toISOString(),
+    },
+  };
+}
+
+// --- receiving stock ----------------------------------------------------------
+
+/** Book a delivery in: a batch with its own expiry, added to the medicine's
+ *  stock. Selling later draws these down earliest-expiry-first. */
+export async function receiveStock(input: {
+  medicineId: ID;
+  quantity: number;
+  batchNumber?: string;
+  expiryDate?: string; // "YYYY-MM-DD"
+  costPrice?: number;
+  notes?: string;
+  receivedBy?: string;
+  receivedById?: ID;
+  branchId?: ID; // stamped from the session: the branch taking delivery
+}): Promise<{ error: string } | void> {
+  const branchId = input.branchId ?? (await ensureBranchSetup());
+  const quantity = Math.round(Number(input.quantity));
+  if (!Number.isFinite(quantity) || quantity < 1) {
+    return { error: "Enter how many units arrived." };
+  }
+  const medicine = await prisma.medicine.findUnique({ where: { id: input.medicineId } });
+  if (!medicine) return { error: "That medicine is no longer in the catalog." };
+
+  let expiryDate: Date | undefined;
+  if (input.expiryDate) {
+    const d = new Date(`${input.expiryDate}T00:00:00`);
+    if (Number.isNaN(d.getTime())) return { error: "Enter a valid expiry date." };
+    if (d.getTime() < Date.now()) return { error: "That batch has already expired." };
+    expiryDate = d;
+  }
+  const costPrice =
+    input.costPrice === undefined || input.costPrice === null ? undefined : Number(input.costPrice);
+  if (costPrice !== undefined && (!Number.isFinite(costPrice) || costPrice < 0)) {
+    return { error: "Enter a valid cost price." };
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.medicineBatch.create({
+      data: {
+        medicineId: input.medicineId,
+        branchId,
+        quantity,
+        batchNumber: cleanText(input.batchNumber, 60),
+        expiryDate: expiryDate ?? null,
+        costPrice: costPrice ?? null,
+        notes: cleanText(input.notes, 300),
+        receivedBy: input.receivedBy ?? null,
+        receivedAt: new Date(),
+      },
+    });
+    await adjustBranchStock(tx, input.medicineId, branchId, quantity, {
+      type: "receive",
+      details: [
+        input.batchNumber && `Batch ${input.batchNumber}`,
+        expiryDate && `expires ${input.expiryDate}`,
+        costPrice !== undefined && `cost KSh ${costPrice}`,
+      ]
+        .filter(Boolean)
+        .join(", ") || "Delivery received",
+      byName: input.receivedBy,
+      byId: input.receivedById,
+    });
+    // The latest purchase price is what the next margin should be based on.
+    if (costPrice !== undefined) {
+      await tx.medicine.update({ where: { id: input.medicineId }, data: { costPrice } });
+    }
+  }, SALE_TX_OPTIONS);
+}
+
+/** Send stock from one branch to another. Batches travel with their batch
+ *  number and expiry — earliest-expiring first — so the receiving branch's
+ *  expiry tracking stays exact. Stock with no batches moves as a plain count. */
+export async function transferStock(input: {
+  medicineId: ID;
+  fromBranchId: ID;
+  toBranchId: ID;
+  quantity: number;
+  notes?: string;
+  byName?: string;
+  byId?: ID;
+}): Promise<{ error: string } | void> {
+  const quantity = Math.round(Number(input.quantity));
+  if (!Number.isFinite(quantity) || quantity < 1) return { error: "Enter how many units to send." };
+  if (!input.fromBranchId || !input.toBranchId) return { error: "Choose both branches." };
+  if (input.fromBranchId === input.toBranchId) return { error: "Pick two different branches." };
+
+  const [medicine, branches, onShelf] = await Promise.all([
+    prisma.medicine.findUnique({ where: { id: input.medicineId } }),
+    prisma.branch.findMany({ where: { id: { in: [input.fromBranchId, input.toBranchId] } } }),
+    branchStockOf([input.medicineId], input.fromBranchId),
+  ]);
+  if (!medicine) return { error: "That medicine is no longer in the catalog." };
+  const to = branches.find((b) => b.id === input.toBranchId);
+  if (branches.length !== 2 || !to) return { error: "One of those branches no longer exists." };
+  if (!to.active) return { error: `${to.name} is closed — reopen it before sending stock there.` };
+  const available = onShelf.get(input.medicineId) ?? 0;
+  if (available < quantity) {
+    return { error: `Only ${available} unit(s) at the sending branch.` };
+  }
+
+  // Which batches move (in-date, earliest expiry first). A medicine without
+  // batches produces no plan and moves as a plain count.
+  const plan = await planFefo([{ medicineId: input.medicineId, quantity }], input.fromBranchId);
+  const batches = await prisma.medicineBatch.findMany({
+    where: { id: { in: plan.map((p) => p.batchId) } },
+  });
+  const batchById = new Map(batches.map((b) => [b.id, b]));
+  const hasBatches = await prisma.medicineBatch.count({
+    where: { medicineId: input.medicineId, branchId: input.fromBranchId, quantity: { gt: 0 } },
+  });
+  const planned = plan.reduce((s, p) => s + p.take, 0);
+  if (hasBatches > 0 && planned < quantity) {
+    return { error: `Only ${planned} in-date unit(s) can be sent — expired stock stays behind.` };
+  }
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      await applyFefo(tx, plan);
+      for (const p of plan) {
+        const b = batchById.get(p.batchId)!;
+        await tx.medicineBatch.create({
+          data: {
+            medicineId: input.medicineId,
+            branchId: input.toBranchId,
+            quantity: p.take,
+            batchNumber: b.batchNumber,
+            expiryDate: b.expiryDate,
+            costPrice: b.costPrice,
+            receivedBy: input.byName ?? null,
+            receivedAt: new Date(),
+            notes: `Transferred in${b.receivedAt ? ` (originally received ${b.receivedAt.toISOString().slice(0, 10)})` : ""}`,
+          },
+        });
+      }
+      // Counts move between branches; the all-branch total is unchanged.
+      const fromName = branches.find((b) => b.id === input.fromBranchId)?.name ?? "another branch";
+      const by = { byName: input.byName, byId: input.byId, reference: "Stock transfer" };
+      await adjustBranchStock(tx, input.medicineId, input.fromBranchId, -quantity, {
+        type: "transfer-out",
+        details: `Sent to ${to.name}${input.notes ? ` — ${input.notes}` : ""}`,
+        ...by,
+      });
+      await adjustBranchStock(tx, input.medicineId, input.toBranchId, quantity, {
+        type: "transfer-in",
+        details: `Received from ${fromName}`,
+        ...by,
+      });
+      await tx.stockTransfer.create({
+        data: {
+          medicineId: input.medicineId,
+          fromBranchId: input.fromBranchId,
+          toBranchId: input.toBranchId,
+          quantity,
+          notes: cleanText(input.notes, 300),
+          byName: input.byName ?? null,
+        },
+      });
+    }, SALE_TX_OPTIONS);
+  } catch (err) {
+    if (err instanceof StockChangedError) return { error: STOCK_CHANGED };
+    throw err;
+  }
+}
+
+/** Write off an expired (or damaged) batch: it leaves the shelf and the
+ *  medicine's stock count, and the reason is kept on the batch. */
+export async function writeOffBatch(input: {
+  batchId: ID;
+  reason?: string;
+  writtenOffBy?: string;
+  writtenOffById?: ID;
+}): Promise<{ error: string } | void> {
+  const batch = await prisma.medicineBatch.findUnique({ where: { id: input.batchId } });
+  if (!batch) return { error: "That batch no longer exists." };
+  if (batch.quantity <= 0) return { error: "That batch is already empty." };
+  const branchId = batch.branchId ?? (await ensureBranchSetup());
+  try {
+  await prisma.$transaction(async (tx) => {
+    // Only if nothing was sold from the batch since it was read — otherwise
+    // the stock count would drop by more than the batch still holds.
+    const r = await tx.medicineBatch.updateMany({
+      where: { id: batch.id, quantity: batch.quantity },
+      data: {
+        quantity: 0,
+        notes: [
+          batch.notes,
+          `Written off ${new Date().toISOString().slice(0, 10)}${input.writtenOffBy ? ` by ${input.writtenOffBy}` : ""}${input.reason ? `: ${input.reason}` : ""}`,
+        ]
+          .filter(Boolean)
+          .join(" | ")
+          .slice(0, 500),
+      },
+    });
+    if (r.count !== 1) throw new StockChangedError();
+    await adjustBranchStock(tx, batch.medicineId, branchId, -batch.quantity, {
+      type: "write-off",
+      details: [
+        batch.batchNumber && `Batch ${batch.batchNumber}`,
+        batch.expiryDate && `expiry ${batch.expiryDate.toISOString().slice(0, 10)}`,
+        input.reason,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      byName: input.writtenOffBy,
+      byId: input.writtenOffById,
+    });
+  }, SALE_TX_OPTIONS);
+  } catch (err) {
+    if (err instanceof StockChangedError) {
+      return { error: "That batch changed while you were writing it off. Please try again." };
+    }
+    throw err;
+  }
+}
+
+// --- till sessions (shifts) ---------------------------------------------------
+
+/** The cashier's open till, if they have one. Sales are attached to it so the
+ *  end-of-shift count has something to reconcile against. */
+async function openShiftOf(userId?: ID) {
+  if (!userId) return null;
+  return prisma.shift.findFirst({ where: { cashierId: userId, status: "open" } });
+}
+
+/** Add a payment to the running totals of an open till. */
+async function addToShift(tx: Tx, shiftId: ID, method: PaymentMethod, amount: number) {
+  const field =
+    method === "cash" ? "totalCashSales" : method === "mpesa" ? "totalMpesaSales" : "totalCardSales";
+  await tx.shift.update({
+    where: { id: shiftId },
+    data: { [field]: { increment: amount } },
+  });
+}
+
+export async function openShift(input: {
+  openingCash: number;
+  openingNotes?: string;
+  cashierId?: ID;
+  cashierName?: string;
+  branchId?: ID; // stamped from the session: whose drawer this is
+}): Promise<{ error: string } | void> {
+  if (!input.cashierId) return { error: "Sign in again to open a till." };
+  const existing = await openShiftOf(input.cashierId);
+  if (existing) return { error: "You already have an open till — close it first." };
+  const openingCash = Number(input.openingCash);
+  if (!Number.isFinite(openingCash) || openingCash < 0) {
+    return { error: "Enter the opening cash float." };
+  }
+  await prisma.shift.create({
+    data: {
+      cashierId: input.cashierId,
+      cashierName: input.cashierName ?? "Cashier",
+      branchId: input.branchId ?? (await ensureBranchSetup()),
+      openingCash,
+      openingNotes: cleanText(input.openingNotes, 300),
+      openedAt: new Date(),
+    },
+  });
+}
+
+/** Close the till against a physical cash count. Expected cash is the opening
+ *  float plus the cash taken during the session; anything else is a shortage
+ *  or an overage, and a session that doesn't balance is flagged for a manager.
+ *  M-Pesa is checked too: what the till recorded against what M-Pesa confirmed. */
+export async function closeShift(input: {
+  closingCashCounted: number;
+  closingNotes?: string;
+  cashierId?: ID;
+}): Promise<{ error: string } | { shift: Shift }> {
+  if (!input.cashierId) return { error: "Sign in again to close the till." };
+  const shift = await openShiftOf(input.cashierId);
+  if (!shift) return { error: "You have no open till." };
+  const counted = Number(input.closingCashCounted);
+  if (!Number.isFinite(counted) || counted < 0) {
+    return { error: "Enter the cash you counted in the drawer." };
+  }
+
+  const expected = Math.round((shift.openingCash + shift.totalCashSales) * 100) / 100;
+  const difference = Math.round((counted - expected) * 100) / 100;
+
+  // M-Pesa actually confirmed against this till's sales, over its lifetime.
+  const confirmed = await prisma.mpesaTransaction.aggregate({
+    where: { status: "success", createdAt: { gte: shift.openedAt } },
+    _sum: { amount: true },
+  });
+  const mpesaVariance =
+    Math.round(((confirmed._sum.amount ?? 0) - shift.totalMpesaSales) * 100) / 100;
+
+  const balanced = Math.abs(difference) < 0.01;
+  const closed = await prisma.shift.update({
+    where: { id: shift.id },
+    data: {
+      status: balanced ? "closed" : "discrepancy",
+      closedAt: new Date(),
+      closingCashCounted: counted,
+      closingNotes: cleanText(input.closingNotes, 300),
+      expectedClosingCash: expected,
+      cashShortageOverage: difference,
+      mpesaVariance,
+    },
+  });
+  return { shift: mapShift(closed) };
+}
+
+// --- walk-in pharmacy counter ------------------------------------------------
+
+/** MRN of the one shared patient record every walk-in sale hangs off. */
+export const WALK_IN_MRN = "WALK-IN";
+
+/** The shared walk-in patient, created the first time the counter sells. */
+async function walkInPatientId(): Promise<ID> {
+  const p = await prisma.patient.upsert({
+    where: { mrn: WALK_IN_MRN },
+    update: {},
+    create: {
+      mrn: WALK_IN_MRN,
+      nationalId: WALK_IN_MRN,
+      firstName: "Walk-in",
+      lastName: "customer",
+      gender: "other",
+      age: 0,
+      phone: "",
+    },
+  });
+  return p.id;
+}
+
+const cleanText = (s: string | undefined, max = 120) => s?.trim().slice(0, max) || null;
+
+/** Over-the-counter sale for someone who came only to buy medicine: no
+ *  registration, triage or doctor. Recorded as a closed "walk-in" visit so
+ *  stock, reports, accounting and M-Pesa reconciliation all see it exactly
+ *  like a clinic sale. Prescription-only medicines need an outside
+ *  prescription (prescriber + facility) recorded with the sale. */
+export async function sellWalkIn(input: {
+  method: PaymentMethod;
+  reference?: string;
+  items: { medicineId: ID; quantity: number }[];
+  customerName?: string;
+  customerPhone?: string;
+  prescriber?: string;
+  prescriberFacility?: string;
+  takenBy?: string;
+  takenByUserId?: ID; // stamped from the session, to find the open till
+  branchId?: ID; // stamped from the session: the counter's branch
+}): Promise<{ error: string } | { payment: Payment; visitId: ID }> {
+  const branchId = input.branchId ?? (await ensureBranchSetup());
+  const items = (input.items ?? [])
+    .map((i) => ({ medicineId: i.medicineId, quantity: Math.round(Number(i.quantity)) }))
+    .filter((i) => i.quantity > 0);
+  if (items.length === 0) return { error: "The cart is empty — add at least one medicine." };
+  if (!["cash", "mpesa", "card"].includes(input.method)) {
+    return { error: "Choose a payment method." };
+  }
+
+  // Chosen up front so the M-Pesa transaction can be tied to this sale.
+  let visitId = randomBytes(12).toString("hex");
+
+  // A retried M-Pesa sale (the reply got lost after payment) must not sell
+  // twice: if this payment already closed a walk-in sale, hand that back.
+  const ref = input.reference?.trim();
+  if (input.method === "mpesa" && ref && mpesaConfigured()) {
+    const tx = await prisma.mpesaTransaction.findUnique({ where: { checkoutRequestId: ref } });
+    if (tx?.visitId) {
+      const done = await prisma.visit.findUnique({ where: { id: tx.visitId } });
+      // Claimed by an attempt that failed before saving the sale — retry
+      // under the same id so the claim still matches.
+      if (!done) visitId = tx.visitId;
+      else if (done.kind === "walk-in" && done.payment) {
+        return {
+          visitId: done.id,
+          payment: {
+            amount: done.payment.amount,
+            method: done.payment.method as PaymentMethod,
+            reference: done.payment.reference ?? undefined,
+            paidAt: done.payment.paidAt.toISOString(),
+          },
+        };
+      }
+    }
+  }
+
+  const priced = await priceCart(items, branchId);
+  if ("error" in priced) return priced;
+  const { saleItems, pharmacyCharges, prescriptionOnly } = priced;
+
+  const prescriber = cleanText(input.prescriber);
+  const prescriberFacility = cleanText(input.prescriberFacility);
+  if (prescriptionOnly.length > 0 && (!prescriber || !prescriberFacility)) {
+    return {
+      error: `${prescriptionOnly.join(", ")} ${prescriptionOnly.length > 1 ? "are" : "is"} prescription-only — record the prescribing doctor and facility from the customer's prescription.`,
+    };
+  }
+
+  const total = totalOf(pharmacyCharges);
+  const claim = await claimMpesa(input.method, input.reference, total, visitId);
+  if ("error" in claim) return claim;
+
+  const paidAt = new Date();
+  const paymentId = crypto.randomUUID();
+  const charges = settleCharges(pharmacyCharges, pharmacyCharges, paymentId, paidAt);
+  // Reads happen before the transaction; inside it there are only writes.
+  const [patientId, shift, fefo] = await Promise.all([
+    walkInPatientId(),
+    openShiftOf(input.takenByUserId),
+    planFefo(items, branchId),
+  ]);
+  try {
+  await prisma.$transaction(async (tx) => {
+    for (const item of items) {
+      await adjustBranchStock(tx, item.medicineId, branchId, -item.quantity, {
+        type: "sale",
+        details: `Community (walk-in)${input.customerName?.trim() ? ` — ${input.customerName.trim().slice(0, 60)}` : ""}${prescriptionOnly.length ? " · Rx recorded" : ""}`,
+        reference: `Walk-in sale ${visitId}`,
+        byName: input.takenBy,
+        byId: input.takenByUserId,
+      });
+    }
+    // Clear the earliest-expiring batches first.
+    await applyFefo(tx, fefo);
+    if (shift) await addToShift(tx, shift.id, input.method, total);
+    await tx.visit.create({
+      data: {
+        id: visitId,
+        patientId,
+        kind: "walk-in",
+        branchId,
+        shiftId: shift?.id ?? null,
+        walkIn: {
+          customerName: cleanText(input.customerName),
+          customerPhone: cleanText(input.customerPhone, 20),
+          prescriber: prescriptionOnly.length > 0 ? prescriber : null,
+          prescriberFacility: prescriptionOnly.length > 0 ? prescriberFacility : null,
+        },
+        vitals: EMPTY_VITALS,
+        complaint: "",
+        status: "completed",
+        timeline: [{ status: "completed", at: paidAt }],
+        billingMode: "pay-at-end",
+        charges,
+        saleItems,
+        payments: [
+          {
+            id: paymentId,
+            amount: total,
+            method: input.method,
+            reference: claim.reference ?? null,
+            paidAt,
+            covers: charges.map((c) => c.id),
+            takenBy: input.takenBy ?? null,
+          },
+        ],
+        payment: {
+          amount: total,
+          method: input.method,
+          reference: claim.reference ?? null,
+          paidAt,
+        },
+      },
+    });
+  }, SALE_TX_OPTIONS);
+  } catch (err) {
+    if (err instanceof StockChangedError) return { error: STOCK_CHANGED };
+    throw err;
+  }
+  return {
+    visitId,
+    payment: {
+      amount: total,
+      method: input.method,
+      reference: claim.reference,
       paidAt: paidAt.toISOString(),
     },
   };

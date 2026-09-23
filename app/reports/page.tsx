@@ -47,9 +47,14 @@ import {
   doctorName,
   formatDuration,
   outstandingTotal,
+  clinicVisits,
+  isWalkIn,
   patientMap,
-  patientName,
+  payerName,
   paymentsOf,
+  SALE_SOURCE_LABELS,
+  type SaleSource,
+  saleSource,
 } from "@/lib/selectors";
 import {
   downloadCsv,
@@ -163,6 +168,7 @@ export default function ReportsPage() {
   const [medSearch, setMedSearch] = useState("");
   const [debtorSearch, setDebtorSearch] = useState("");
   const [takingsSearch, setTakingsSearch] = useState("");
+  const [takingsSource, setTakingsSource] = useState<SaleSource | "all">("all");
 
   const { from, to } = useMemo(
     () => resolveRange(preset, fromInput, toInput),
@@ -177,9 +183,10 @@ export default function ReportsPage() {
 
     const patients = patientMap(data);
     const doctors = doctorMap(data);
-    const nameOf = (visit: Visit) => patientName(patients.get(visit.patientId));
+    const nameOf = (visit: Visit) => payerName(patients, visit);
 
-    const visits = data.visits.filter((v) => inRange(v.createdAt));
+    // Clinic visits only: walk-in counter sales are revenue, not visits.
+    const visits = clinicVisits(data).filter((v) => inRange(v.createdAt));
     const completed = visits.filter((v) => v.status === "completed");
 
     // All payments collected in this window
@@ -191,8 +198,11 @@ export default function ReportsPage() {
           new Date(b.payment.paidAt).getTime() -
           new Date(a.payment.paidAt).getTime(),
       );
-    const paid = [...new Set(takings.map((t) => t.visit))];
     const revenue = takings.reduce((sum, t) => sum + t.payment.amount, 0);
+    const walkInTakings = takings.filter((t) => isWalkIn(t.visit));
+    const walkInRevenue = walkInTakings.reduce((sum, t) => sum + t.payment.amount, 0);
+    // Revenue per visit is about clinic visits, so counter sales stay out of it.
+    const paid = [...new Set(takings.filter((t) => !isWalkIn(t.visit)).map((t) => t.visit))];
 
     // Revenue split by payment method
     const byMethod = new Map<PaymentMethod, { count: number; amount: number }>();
@@ -422,7 +432,7 @@ export default function ReportsPage() {
     const collectionRate =
       totalPotentialBilling > 0 ? (revenue / totalPotentialBilling) * 100 : 100;
     const avgRevenuePerVisit =
-      paid.length > 0 ? revenue / paid.length : 0;
+      paid.length > 0 ? (revenue - walkInRevenue) / paid.length : 0;
     const visitCompletionRate =
       visits.length > 0 ? (completed.length / visits.length) * 100 : 0;
 
@@ -432,6 +442,8 @@ export default function ReportsPage() {
       doctors,
       revenue,
       paidVisits: paid.length,
+      walkInCount: walkInTakings.length,
+      walkInRevenue,
       takings,
       byMethod,
       byLine,
@@ -507,15 +519,20 @@ export default function ReportsPage() {
   }, [report, debtorSearch]);
 
   const filteredTakings = useMemo(() => {
-    if (!takingsSearch.trim()) return report.takings;
+    const bySource =
+      takingsSource === "all"
+        ? report.takings
+        : report.takings.filter((t) => saleSource(t.visit) === takingsSource);
+    if (!takingsSearch.trim()) return bySource;
     const q = takingsSearch.toLowerCase();
-    return report.takings.filter((t) => {
+    return bySource.filter((t) => {
       const patient = report.nameOf(t.visit).toLowerCase();
       const ref = (t.payment.reference ?? "").toLowerCase();
       const method = t.payment.method.toLowerCase();
-      return patient.includes(q) || ref.includes(q) || method.includes(q);
+      const source = SALE_SOURCE_LABELS[saleSource(t.visit)].toLowerCase();
+      return patient.includes(q) || ref.includes(q) || method.includes(q) || source.includes(q);
     });
-  }, [report, takingsSearch]);
+  }, [report, takingsSearch, takingsSource]);
 
   // CSV Export configurations
   const sections = useMemo((): {
@@ -541,6 +558,8 @@ export default function ReportsPage() {
               { metric: "Total Revenue Collected (KSh)", value: num(report.revenue) },
               { metric: "Total Payments Processed", value: report.takings.length },
               { metric: "Total Paid Patient Encounters", value: report.paidVisits },
+              { metric: "Walk-in Counter Sales", value: report.walkInCount },
+              { metric: "Walk-in Counter Revenue (KSh)", value: num(report.walkInRevenue) },
               { metric: "Total Clinic Registrations", value: report.visits.length },
               { metric: "Visits Completed", value: report.completedCount },
               {
@@ -587,6 +606,7 @@ export default function ReportsPage() {
                 value: (r) => patients.get(r.visit.patientId)?.mrn ?? "",
               },
               { header: "Patient Name", value: (r) => nameOf(r.visit) },
+              { header: "Source", value: (r) => SALE_SOURCE_LABELS[saleSource(r.visit)] },
               { header: "Payment Method", value: (r) => METHOD_META[r.payment.method]?.label ?? r.payment.method },
               { header: "Reference / Transaction Code", value: (r) => r.payment.reference ?? "" },
               { header: "Amount (KSh)", value: (r) => num(r.payment.amount) },
@@ -1023,6 +1043,8 @@ export default function ReportsPage() {
                 <span>{report.takings.length} payments taken</span>
                 <span className="font-medium text-teal-100">
                   {report.paidVisits} paid visit{report.paidVisits === 1 ? "" : "s"}
+                  {report.walkInCount > 0 &&
+                    ` · ${report.walkInCount} walk-in sale${report.walkInCount === 1 ? "" : "s"} (${money(report.walkInRevenue)})`}
                 </span>
               </div>
             </div>
@@ -1387,16 +1409,43 @@ export default function ReportsPage() {
                 </p>
               </div>
 
-              {/* Table Search Input */}
-              <div className="relative w-full sm:w-64">
-                <SearchIcon className="absolute left-3 top-2.5 size-4 text-zinc-400" />
-                <input
-                  type="text"
-                  placeholder="Search patient, ref, method..."
-                  value={takingsSearch}
-                  onChange={(e) => setTakingsSearch(e.target.value)}
-                  className={cn(inputClass, "h-9 w-full pl-9 text-xs")}
-                />
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                {/* Source filter: in-house (clinic) vs community (walk-in) */}
+                <div className="flex rounded-lg border border-zinc-200 bg-white p-0.5 text-[11px] font-medium">
+                  {(
+                    [
+                      ["all", "All"],
+                      ["in-house", "In-house"],
+                      ["community", "Community"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      onClick={() => setTakingsSource(key)}
+                      aria-pressed={takingsSource === key}
+                      className={cn(
+                        "rounded-md px-2.5 py-1 transition-colors",
+                        takingsSource === key
+                          ? "bg-teal-700 text-white"
+                          : "text-zinc-600 hover:bg-zinc-50",
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Table Search Input */}
+                <div className="relative w-full sm:w-64">
+                  <SearchIcon className="absolute left-3 top-2.5 size-4 text-zinc-400" />
+                  <input
+                    type="text"
+                    placeholder="Search patient, ref, method..."
+                    value={takingsSearch}
+                    onChange={(e) => setTakingsSearch(e.target.value)}
+                    className={cn(inputClass, "h-9 w-full pl-9 text-xs")}
+                  />
+                </div>
               </div>
             </div>
 
@@ -1411,6 +1460,7 @@ export default function ReportsPage() {
                     <tr className="border-b border-zinc-200 bg-zinc-50 text-zinc-500">
                       <th className="rounded-l-lg py-2.5 pl-3 font-semibold">Time & Date</th>
                       <th className="py-2.5 font-semibold">Patient</th>
+                      <th className="py-2.5 font-semibold">Source</th>
                       <th className="py-2.5 font-semibold">Method</th>
                       <th className="py-2.5 font-semibold">Reference</th>
                       <th className="py-2.5 pr-3 text-right font-semibold rounded-r-lg">Amount (KSh)</th>
@@ -1434,6 +1484,17 @@ export default function ReportsPage() {
                             {pat?.mrn && (
                               <span className="ml-1.5 rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] font-mono text-zinc-500">
                                 {pat.mrn}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3">
+                            {saleSource(t.visit) === "community" ? (
+                              <span className="inline-flex rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-inset ring-violet-200">
+                                Community
+                              </span>
+                            ) : (
+                              <span className="inline-flex rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-inset ring-sky-200">
+                                In-house
                               </span>
                             )}
                           </td>

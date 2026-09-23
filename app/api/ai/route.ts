@@ -8,8 +8,8 @@ import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import * as repo from "@/lib/server/clinic-repo";
 import { getSession } from "@/lib/auth/session";
-import { hasPermission, ROLE_LABELS } from "@/lib/auth/roles";
-import { paymentsOf } from "@/lib/selectors";
+import { canView, ROLE_LABELS } from "@/lib/auth/roles";
+import { clinicVisits, isWalkIn, paymentsOf } from "@/lib/selectors";
 import type { ClinicData, Visit } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -57,7 +57,9 @@ function adminSnapshot(data: ClinicData): string {
     .slice(0, 5)
     .map(([name, s]) => `- ${name}: ${s.qty} units, KSh ${s.amount}`);
 
-  const durations = data.visits
+  const walkInsWeek = paidWeek.filter(isWalkIn).length;
+  // Counter sales take no time in the clinic — they'd drag the average down.
+  const durations = clinicVisits(data)
     .filter((v) => v.status === "completed")
     .map((v) => {
       const t = v.timeline;
@@ -74,7 +76,7 @@ function adminSnapshot(data: ClinicData): string {
 
   return [
     "=== ADMIN-ONLY DETAIL ===",
-    `Revenue last 7 days: KSh ${revenueWeek} across ${paidWeek.length} paid visits (${[...byMethod.entries()].map(([m, a]) => `${m}: KSh ${a}`).join(", ") || "no payments"}).`,
+    `Revenue last 7 days: KSh ${revenueWeek} across ${paidWeek.length - walkInsWeek} paid clinic visits and ${walkInsWeek} walk-in pharmacy counter sales (${[...byMethod.entries()].map(([m, a]) => `${m}: KSh ${a}`).join(", ") || "no payments"}).`,
     topSellers.length > 0
       ? `Top-selling medicines (7 days):\n${topSellers.join("\n")}`
       : "No pharmacy sales in the last 7 days.",
@@ -121,7 +123,7 @@ function snapshot(data: ClinicData): string {
 
   return [
     `Current date/time: ${new Date().toISOString()}`,
-    `Totals: ${data.patients.length} patients, ${data.visits.length} visits (${open.length} open), ${data.orders.length} orders (${pendingOrders.length} pending), ${data.medicines.length} catalog medicines, ${data.doctors.length} doctors.`,
+    `Totals: ${data.patients.length} patients, ${clinicVisits(data).length} clinic visits (${open.length} open), ${data.visits.length - clinicVisits(data).length} walk-in pharmacy counter sales, ${data.orders.length} orders (${pendingOrders.length} pending), ${data.medicines.length} catalog medicines, ${data.doctors.length} doctors.`,
     `Queue right now: ${[...byStatus.entries()].map(([s, n]) => `${s}: ${n}`).join(", ") || "empty"}.`,
     `Revenue today: KSh ${revenueToday} across ${paidToday.length} paid visits.`,
     open.length > 0 ? `Open visits:\n${openLines.join("\n")}` : "No patients in the building.",
@@ -169,7 +171,7 @@ export async function POST(req: Request) {
   try {
     const data = await repo.getClinicData();
 
-    const isAdmin = hasPermission(session.role, "ai.admin_insights");
+    const isAdmin = canView(session.role, "ai.admin_insights");
     const system = [
       "You are the CarePharm assistant, embedded in a small clinic's management app in Kenya.",
       `You are talking to ${session.name}, a ${ROLE_LABELS[session.role]}.`,

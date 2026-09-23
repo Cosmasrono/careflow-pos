@@ -4,6 +4,7 @@ import "./globals.css";
 import { AppShell } from "@/components/AppShell";
 import { SessionProvider } from "@/components/SessionProvider";
 import { SessionLockGate } from "@/components/SessionLockGate";
+import { SystemLockGate } from "@/components/SystemLockGate";
 import { Toaster } from "@/components/Toaster";
 import { getSession } from "@/lib/auth/session";
 
@@ -39,11 +40,16 @@ export default async function RootLayout({
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} ${fraunces.variable} h-full antialiased`}
+      // Browser extensions (password managers, writing tools…) add their own
+      // attributes to <html> before React loads, which otherwise trips the
+      // hydration warning on every page.
+      suppressHydrationWarning
     >
       <body className="min-h-full flex flex-col">
         <SessionProvider value={session}>
           <AppShell>{children}</AppShell>
           <SessionLockGate />
+          <SystemLockGate />
           <Toaster />
         </SessionProvider>
       </body>

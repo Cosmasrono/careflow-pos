@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { verifyPassword } from "@/lib/auth/password";
 import { signSession, SESSION_COOKIE, SESSION_MAX_AGE } from "@/lib/auth/jwt";
 import type { Role } from "@/lib/auth/roles";
+import { developerLogin, lockMessageFor, systemLock } from "@/lib/server/developer";
 
 export const runtime = "nodejs";
 
@@ -16,6 +17,15 @@ export async function POST(req: Request) {
       .trim()
       .toLowerCase();
     const password = body.password;
+
+    // The developer's support account comes from .env, not the database, and
+    // always gets in — it's the one that can unlock a locked system.
+    const developer = identifier
+      ? await developerLogin(identifier, String(password ?? ""))
+      : null;
+    if (developer) {
+      return withSession(await signSession(developer), developer.name, developer.role);
+    }
 
     // Guarded: a blank identifier would otherwise match the email-less users
     // created by the seed script, whose `email` is null.
@@ -37,27 +47,34 @@ export async function POST(req: Request) {
       );
     }
 
+    // While the developer has locked the system, no clinic account gets in.
+    const lock = await systemLock();
+    if (lock.locked) {
+      return NextResponse.json({ error: lockMessageFor(lock) }, { status: 423 });
+    }
+
     const token = await signSession({
       id: user.id,
       username: user.username,
       name: user.name,
       role: user.role as Role,
     });
-
-    const res = NextResponse.json({
-      ok: true,
-      user: { name: user.name, role: user.role },
-    });
-    res.cookies.set(SESSION_COOKIE, token, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
-      path: "/",
-      maxAge: SESSION_MAX_AGE,
-    });
-    return res;
+    return withSession(token, user.name, user.role);
   } catch (err) {
     console.error("login failed", err);
     return NextResponse.json({ error: "Login failed" }, { status: 500 });
   }
+}
+
+/** The success reply, carrying the session cookie. */
+function withSession(token: string, name: string, role: string) {
+  const res = NextResponse.json({ ok: true, user: { name, role } });
+  res.cookies.set(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: SESSION_MAX_AGE,
+  });
+  return res;
 }

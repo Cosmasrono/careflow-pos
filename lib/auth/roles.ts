@@ -1,6 +1,8 @@
 // Roles, the per-role navigation, and access rules. Pure data — safe to import
 // on the client (no crypto / no server-only APIs).
 
+import { BRANCHES_ENABLED, BRANCH_PAGES } from "@/lib/features";
+
 export type Role =
   | "admin"
   | "receptionist"
@@ -8,7 +10,11 @@ export type Role =
   | "doctor"
   | "lab"
   | "radiology"
-  | "pharmacist";
+  | "pharmacist"
+  // The software vendor's support account. Not a clinic user: it signs in with
+  // credentials from the server's .env, sees every page and branch, and can't
+  // change clinic data — only switch the system, branches and accounts on/off.
+  | "developer";
 
 export type Permission =
   | "users.manage"
@@ -33,6 +39,8 @@ export interface SessionUser {
   role: Role;
 }
 
+/** Roles a clinic admin can give a staff account. "developer" is deliberately
+ *  absent — that account comes from the server's configuration only. */
 export const ROLES: Role[] = [
   "admin",
   "receptionist",
@@ -51,6 +59,7 @@ export const ROLE_LABELS: Record<Role, string> = {
   lab: "Lab technician",
   radiology: "Radiology technician",
   pharmacist: "Pharmacist",
+  developer: "Developer (view only)",
 };
 
 export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
@@ -82,11 +91,21 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     "clinic.medicine.manage",
     "clinic.payments.take",
   ],
+  // No write permission at all — see canView() for what it may read.
+  developer: [],
 };
 
 export function hasPermission(role: Role, permission: Permission): boolean {
   return ROLE_PERMISSIONS[role]?.includes(permission) ?? false;
 }
+
+/** May this role *read* what the permission guards? The developer reads
+ *  everything and changes nothing; everyone else reads what they may manage. */
+export function canView(role: Role, permission: Permission): boolean {
+  return role === "developer" || hasPermission(role, permission);
+}
+
+export const isDeveloper = (role: Role) => role === "developer";
 
 export interface NavItem {
   href: string;
@@ -105,6 +124,29 @@ export const NAV: NavItem[] = [
     // Admin-only: it shows a live overview of every station, so exposing it
     // to station staff would leak the other stations' work.
     roles: ["admin"],
+  },
+  {
+    // The developer's view of the whole system — branches, accounts, money,
+    // alerts — and the only switches it may flip: system, branch and account
+    // on/off. Clinic admins never see it.
+    href: "/developer",
+    label: "Developer console",
+    icon: "🛡️",
+    roles: ["developer"],
+  },
+  {
+    // Over-the-counter sales to customers who never enter the clinic process.
+    href: "/walk-in",
+    label: "Walk-in counter",
+    icon: "🏪",
+    roles: ["pharmacist", "admin"],
+  },
+  {
+    // Demand forecast, reorder advice, stockout and expiry risk.
+    href: "/ai-insights",
+    label: "AI insights",
+    icon: "✨",
+    roles: ["pharmacist", "admin"],
   },
   {
     href: "/reception",
@@ -128,6 +170,13 @@ export const NAV: NavItem[] = [
     href: "/pharmacy",
     label: "Pharmacy",
     icon: "💊",
+    roles: ["pharmacist", "admin"],
+  },
+  {
+    // Every medicine sale, marked walk-in (community) or clinic (in-house).
+    href: "/sales",
+    label: "Sales",
+    icon: "🧾",
     roles: ["pharmacist", "admin"],
   },
   {
@@ -166,6 +215,27 @@ export const NAV: NavItem[] = [
     roles: ["pharmacist", "admin"],
   },
   {
+    // Move stock between branches; batches keep their expiry.
+    href: "/admin/transfers",
+    label: "Stock transfers",
+    icon: "🔁",
+    roles: ["pharmacist", "admin"],
+  },
+  {
+    // The inventory audit trail: every stock/price change, who, where, when.
+    href: "/admin/stock-log",
+    label: "Stock log",
+    icon: "🧾",
+    roles: ["pharmacist", "admin"],
+  },
+  {
+    // Clinic locations: each with its own queue, stock and tills.
+    href: "/admin/branches",
+    label: "Branches",
+    icon: "🏢",
+    roles: ["admin"],
+  },
+  {
     // Priced lab / radiology / procedure catalog the doctor orders from.
     href: "/admin/services",
     label: "Service catalog",
@@ -197,7 +267,13 @@ export const NAV: NavItem[] = [
 ];
 
 export function navForRole(role: Role): NavItem[] {
-  return NAV.filter((n) => n.roles.includes(role));
+  // The developer sees every admin page (read-only) plus its own console.
+  // Branch pages stay out of the menu while branches are switched off.
+  return NAV.filter(
+    (n) =>
+      (n.roles.includes(role) || (role === "developer" && n.roles.includes("admin"))) &&
+      (BRANCHES_ENABLED || !BRANCH_PAGES.includes(n.href)),
+  );
 }
 
 // --- grouping ---------------------------------------------------------------
@@ -220,6 +296,9 @@ const SECTION_DEFS: {
   hrefs: string[];
 }[] = [
   { key: "dashboard", label: "Dashboard", icon: "▦", hrefs: ["/dashboard"] },
+  // Its own entry right after the dashboard: the counter serves customers who
+  // never enter the clinic process, so it isn't one of the patient stations.
+  { key: "walk-in", label: "Walk-in counter", icon: "🏪", hrefs: ["/walk-in"] },
   {
     key: "stations",
     label: "Stations",
@@ -236,15 +315,28 @@ const SECTION_DEFS: {
     key: "money",
     label: "Money",
     icon: "💰",
-    hrefs: ["/reports", "/admin/accounting", "/admin/reconciliation"],
+    hrefs: ["/sales", "/reports", "/admin/accounting", "/admin/reconciliation"],
+  },
+  {
+    key: "inventory",
+    label: "Inventory",
+    icon: "📦",
+    hrefs: ["/admin/medicines", "/admin/transfers", "/admin/stock-log", "/ai-insights"],
   },
   {
     key: "setup",
     label: "Setup",
     icon: "🛠️",
-    hrefs: ["/admin/medicines", "/admin/services", "/admin/users", "/admin/settings"],
+    hrefs: [
+      "/admin/services",
+      "/admin/branches",
+      "/admin/users",
+      "/admin/settings",
+    ],
   },
   { key: "activity", label: "Activity", icon: "🗓️", hrefs: ["/activity"] },
+  // The shell anchors the developer console above the account controls.
+  { key: "developer", label: "Developer console", icon: "🛡️", hrefs: ["/developer"] },
 ];
 
 /** Sections this role can see, each already filtered to its allowed pages.
@@ -282,20 +374,24 @@ const HOME: Record<Role, string> = {
   lab: "/services",
   radiology: "/services",
   pharmacist: "/pharmacy",
+  developer: "/developer",
 };
 
 export function homeForRole(role: Role): string {
   return HOME[role] ?? "/";
 }
 
-/** Can this role open this page path? Admins can open anything. */
+/** Can this role open this page path? Admins can open any clinic page; the
+ *  developer can open every page (read-only — its writes are refused). */
 export function canAccess(role: Role, pathname: string): boolean {
-  if (role === "admin") return true;
+  if (role === "developer") return true;
   const item = NAV.find(
     (n) =>
       pathname === n.href ||
       (n.href !== "/" && pathname.startsWith(n.href + "/")),
   );
+  if (item?.roles.length === 1 && item.roles[0] === "developer") return false;
+  if (role === "admin") return true;
   if (!item) return false; // unknown protected path → deny
   return item.roles.includes(role);
 }

@@ -33,6 +33,8 @@ export async function POST(req: Request) {
       visitId?: string;
       chargeIds?: string[];
       items?: { medicineId: string; quantity: number }[];
+      // Walk-in counter: the outside prescription behind prescription-only items.
+      walkIn?: { prescriber?: string; prescriberFacility?: string };
     };
 
     const phone = normalizePhone(body.phone ?? "");
@@ -75,6 +77,16 @@ export async function POST(req: Request) {
       where: { id: { in: items.map((i) => i.medicineId) } },
     });
     const byId = new Map(medicines.map((m) => [m.id, m]));
+    // Walk-in sale: same prescription-only rule sellWalkIn enforces.
+    if (body.walkIn) {
+      const rxOnly = items.some((i) => byId.get(i.medicineId)?.requiresPrescription);
+      if (rxOnly && (!body.walkIn.prescriber?.trim() || !body.walkIn.prescriberFacility?.trim())) {
+        return NextResponse.json(
+          { error: "Record the prescribing doctor and facility before taking payment." },
+          { status: 400 },
+        );
+      }
+    }
     let amount = outstanding;
     for (const item of items) {
       const med = byId.get(item.medicineId);

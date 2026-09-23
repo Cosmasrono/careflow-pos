@@ -78,7 +78,17 @@ export function SessionLockGate() {
 
   const hiddenPin = useMemo(() => "•".repeat(pin.length), [pin]);
 
-  if (!session || !locked) return null;
+  // The developer account has no PIN (it isn't a clinic user): an idle
+  // developer session on a clinic computer is simply signed out.
+  const idleDeveloper = Boolean(session && locked && session.role === "developer");
+  useEffect(() => {
+    if (!idleDeveloper) return;
+    void fetch("/api/auth/logout", { method: "POST" }).finally(() => {
+      window.location.href = "/login";
+    });
+  }, [idleDeveloper]);
+
+  if (!session || !locked || idleDeveloper) return null;
 
   const unlockWithPin = async () => {
     if (!/^\d{4}$/.test(pin)) {

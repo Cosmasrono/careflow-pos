@@ -12,6 +12,8 @@ import {
 } from "@/components/ui";
 import { ROLES, ROLE_LABELS, type Role } from "@/lib/auth/roles";
 import { notify } from "@/lib/toast";
+import { useClinic } from "@/lib/store";
+import { BRANCHES_ENABLED } from "@/lib/features";
 
 interface StaffUser {
   id: string;
@@ -20,6 +22,7 @@ interface StaffUser {
   name: string;
   role: Role;
   active: boolean;
+  branchId: string | null; // null = every branch (admins) / main (others)
 }
 
 const emptyForm = {
@@ -28,6 +31,7 @@ const emptyForm = {
   email: "",
   role: "receptionist" as Role,
   password: "",
+  branchId: "",
 };
 
 type UsersApiResponse = {
@@ -36,6 +40,9 @@ type UsersApiResponse = {
 };
 
 export default function UsersPage() {
+  const { branches } = useClinic();
+  const openBranches = branches.filter((b) => b.active);
+  const branchName = (id: string | null) => branches.find((b) => b.id === id)?.name;
   const [users, setUsers] = useState<StaffUser[]>([]);
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState<string | null>(null);
@@ -159,6 +166,7 @@ export default function UsersPage() {
                     <th className="px-4 py-2 font-medium">Username</th>
                     <th className="px-4 py-2 font-medium">Email</th>
                     <th className="px-4 py-2 font-medium">Role</th>
+                    {BRANCHES_ENABLED && <th className="px-4 py-2 font-medium">Branch</th>}
                     <th className="px-4 py-2 font-medium">Status</th>
                     <th className="px-4 py-2" />
                   </tr>
@@ -195,6 +203,33 @@ export default function UsersPage() {
                           ))}
                         </select>
                       </td>
+                      {BRANCHES_ENABLED && (
+                      <td className="px-4 py-2">
+                        <select
+                          className={`${inputClass} h-8`}
+                          value={u.branchId ?? ""}
+                          aria-label={`Branch for ${u.name}`}
+                          onChange={(e) =>
+                            patch(u.id, { branchId: e.target.value } as Partial<StaffUser>)
+                          }
+                        >
+                          <option value="">
+                            {u.role === "admin" ? "All branches" : "Main branch (default)"}
+                          </option>
+                          {openBranches.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.name}
+                            </option>
+                          ))}
+                          {/* Keep a closed branch visible so the row doesn't lie. */}
+                          {u.branchId && !openBranches.some((b) => b.id === u.branchId) && (
+                            <option value={u.branchId}>
+                              {branchName(u.branchId) ?? "Removed branch"} (closed)
+                            </option>
+                          )}
+                        </select>
+                      </td>
+                      )}
                       <td className="px-4 py-2">
                         <span
                           className={
@@ -285,6 +320,20 @@ export default function UsersPage() {
                 ))}
               </select>
             </Field>
+            {BRANCHES_ENABLED && (
+            <Field label="Branch">
+              <select className={inputClass} value={form.branchId} onChange={set("branchId")}>
+                <option value="">
+                  {form.role === "admin" ? "All branches" : "Main branch (default)"}
+                </option>
+                {openBranches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            )}
             <Field label="Temporary password (optional)">
               <input
                 className={inputClass}

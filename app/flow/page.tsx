@@ -19,6 +19,7 @@ import { VisitTimeline } from "@/components/VisitTimeline";
 import {
   LONG_STAY_MS,
   VERY_LONG_STAY_MS,
+  clinicVisits,
   doctorMap,
   doctorName,
   formatDuration,
@@ -41,7 +42,8 @@ export default function FlowPage() {
     .sort((a, b) => b.timing.totalMs - a.timing.totalMs);
 
   const todayStr = new Date(nowMs).toDateString();
-  const completedToday = data.visits
+  // Patients who went through the clinic — counter sales never entered it.
+  const completedToday = clinicVisits(data)
     .filter(
       (v) =>
         v.status === "completed" &&

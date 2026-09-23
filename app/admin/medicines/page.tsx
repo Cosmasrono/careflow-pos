@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { addMedicine, importMedicines, updateMedicine, useClinic } from "@/lib/store";
 import type { Medicine } from "@/lib/types";
+import { StockBatchesPanel, batchesOf, daysLeft } from "@/components/StockBatches";
 import {
   Button,
   Card,
@@ -605,6 +606,15 @@ function MedicineRow({
               {med.strength}
             </span>
           )}
+          {med.requiresPrescription && (
+            <span
+              title="Prescription-only: the walk-in counter needs an outside prescription"
+              className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 ring-1 ring-inset ring-rose-200"
+            >
+              Rx only
+            </span>
+          )}
+          <ExpiryBadge medicineId={med.id} />
           {savedStatus && (
             <span className="text-[10px] font-semibold text-emerald-600 animate-in fade-in">
               ✓ Saved
@@ -795,6 +805,12 @@ function EditSingleMedicineModal({
   const [stockMode, setStockMode] = useState<"set" | "add">("set");
   const [stockValue, setStockValue] = useState(String(medicine.stock));
   const [addQty, setAddQty] = useState("0");
+  const [rxOnly, setRxOnly] = useState(medicine.requiresPrescription);
+  const [genericName, setGenericName] = useState(medicine.genericName ?? "");
+  const [barcode, setBarcode] = useState(medicine.barcode ?? "");
+  const [reorderLevel, setReorderLevel] = useState(
+    medicine.reorderLevel === undefined ? "" : String(medicine.reorderLevel),
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -819,7 +835,12 @@ function EditSingleMedicineModal({
       form,
       costPrice: numericCost,
       unitPrice: numericPrice,
-      stock: finalStock,
+      // Only a real stock change: counts are per branch, prices are not.
+      ...(finalStock !== medicine.stock && { stock: finalStock }),
+      requiresPrescription: rxOnly,
+      genericName: genericName.trim(),
+      barcode: barcode.trim(),
+      ...(reorderLevel.trim() !== "" && { reorderLevel: Number(reorderLevel) }),
     });
 
     setLoading(false);
@@ -908,12 +929,51 @@ function EditSingleMedicineModal({
             </Field>
           </div>
 
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Generic name (active ingredient)">
+              <input
+                className={cn(inputClass, "h-9 text-xs")}
+                value={genericName}
+                onChange={(e) => setGenericName(e.target.value)}
+                placeholder="e.g. paracetamol"
+              />
+            </Field>
+            <Field label="Barcode">
+              <input
+                className={cn(inputClass, "h-9 text-xs")}
+                value={barcode}
+                onChange={(e) => setBarcode(e.target.value)}
+                placeholder="Scan or type"
+              />
+            </Field>
+          </div>
+
+          <Field label="Reorder level (warn below this)">
+            <input
+              className={cn(inputClass, "h-9 text-xs")}
+              type="number"
+              min="0"
+              step="1"
+              value={reorderLevel}
+              onChange={(e) => setReorderLevel(e.target.value)}
+              placeholder={String(LOW_STOCK)}
+            />
+          </Field>
+
           {/* Profit Preview */}
           <div className="rounded-xl border border-teal-600/20 bg-teal-50/60 p-3 flex items-center justify-between">
             <span className="text-zinc-600">Unit Profit Margin:</span>
             <span className="font-bold text-teal-950">
               {unitProfit >= 0 ? `+${money(unitProfit)}` : money(unitProfit)} ({marginPct}% margin)
             </span>
+          </div>
+
+          <RxOnlyToggle checked={rxOnly} onChange={setRxOnly} />
+
+          {/* Deliveries with their own expiry dates — what the counter sells
+              down earliest-expiry-first. */}
+          <div className="border-t border-zinc-100 pt-3">
+            <StockBatchesPanel medicine={medicine} />
           </div>
 
           {/* Stock Adjustment Section */}
@@ -1492,9 +1552,65 @@ function ImportGoodsModal({
   );
 }
 
+/** Flags the soonest-expiring batch of a medicine, so stock that needs moving
+ *  (or writing off) is visible without opening the row. */
+function ExpiryBadge({ medicineId }: { medicineId: string }) {
+  const data = useClinic();
+  const batches = batchesOf(data.batches, medicineId);
+  if (batches.length === 0) return null;
+  const soonest = batches[0];
+  const days = daysLeft(soonest);
+  if (days === null || days > 90) return null;
+  const expired = days <= 0;
+  return (
+    <span
+      title={expired ? "Expired stock is blocked from sale" : "Expiring soon"}
+      className={cn(
+        "rounded px-1.5 py-0.5 text-[10px] font-bold",
+        expired ? "bg-red-100 text-red-700" : "bg-amber-50 text-amber-800",
+      )}
+    >
+      {expired ? `${soonest.quantity} expired` : `expires in ${days}d`}
+    </span>
+  );
+}
+
+/** "Prescription only" switch shared by the add and edit forms. */
+function RxOnlyToggle({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <label
+      className={cn(
+        "flex cursor-pointer items-start gap-2.5 rounded-xl border p-3",
+        checked ? "border-rose-300 bg-rose-50/70" : "border-zinc-200 bg-white",
+      )}
+    >
+      <input
+        type="checkbox"
+        className="mt-0.5 accent-rose-700"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span>
+        <span className="block font-bold text-zinc-800">Prescription only (Rx)</span>
+        <span className="block text-[11px] text-zinc-500">
+          Antibiotics, chronic-disease drugs and other PPB prescription-only medicines. The walk-in
+          counter will only sell it against an outside prescription.
+        </span>
+      </span>
+    </label>
+  );
+}
+
 /** Form for onboarding new medications */
 function AddMedicineForm() {
   const [form, setForm] = useState(emptyForm);
+  const [rxOnly, setRxOnly] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
 
@@ -1521,6 +1637,7 @@ function AddMedicineForm() {
       unitPrice: Number(form.unitPrice),
       costPrice: Number(form.costPrice) || 0,
       stock: Number(form.stock) || 0,
+      requiresPrescription: rxOnly,
     });
 
     if (err) {
@@ -1530,6 +1647,7 @@ function AddMedicineForm() {
 
     setSaved(`${form.name.trim()} ${form.strength.trim()}`.trim());
     setForm(emptyForm);
+    setRxOnly(false);
   };
 
   return (
@@ -1636,6 +1754,8 @@ function AddMedicineForm() {
             placeholder="e.g. 100 units"
           />
         </Field>
+
+        <RxOnlyToggle checked={rxOnly} onChange={setRxOnly} />
 
         {error && (
           <p className="rounded-xl bg-red-50 p-3 text-xs font-medium text-red-700">

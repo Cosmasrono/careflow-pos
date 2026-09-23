@@ -3,7 +3,7 @@
 import { NextResponse } from "next/server";
 import * as repo from "@/lib/server/clinic-repo";
 import { getSession } from "@/lib/auth/session";
-import { hasPermission } from "@/lib/auth/roles";
+import { canView, hasPermission } from "@/lib/auth/roles";
 import { mailConfigured, sendCredentialsEmail } from "@/lib/server/mail";
 
 export const runtime = "nodejs";
@@ -21,7 +21,9 @@ async function isSuperAdminSession(userId: string): Promise<boolean> {
 }
 
 export async function GET() {
-  if (!(await ensureCanManageUsers())) {
+  // Admins manage users; the developer may look (its writes are refused).
+  const session = await getSession();
+  if (!session || !canView(session.role, "users.manage")) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
   return NextResponse.json({ users: await repo.listUsers() });

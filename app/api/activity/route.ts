@@ -7,7 +7,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/auth/session";
-import { hasPermission, type Role } from "@/lib/auth/roles";
+import { canView, hasPermission, type Role } from "@/lib/auth/roles";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,7 +40,7 @@ function mapRequest(r: ActivityRow) {
 }
 
 async function listFor(session: { id: string; role: Role }) {
-  const mayViewAll = hasPermission(session.role, "activity.view_all");
+  const mayViewAll = canView(session.role, "activity.view_all");
   const requests = await prisma.activityRequest.findMany({
     where: mayViewAll ? undefined : { userId: session.id },
     orderBy: { createdAt: "desc" },

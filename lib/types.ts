@@ -79,8 +79,23 @@ export interface Visit {
   payments: VisitPayment[]; // every payment event on the visit
   payment?: Payment; // legacy: single lump payment (old records only)
   saleItems?: SaleItem[]; // what the pharmacy actually sold at checkout
+  /** "walk-in": a pharmacy counter sale with no clinic journey. Attached to
+   *  the shared walk-in patient, so it is not a real patient visit. */
+  kind?: "walk-in";
+  walkIn?: WalkInInfo;
+  shiftId?: ID; // till session that took the money
+  branchId?: ID; // clinic location it happened at
   createdAt: string;
   updatedAt: string;
+}
+
+/** Details captured at the walk-in counter — all optional. The prescriber
+ *  fields record the outside prescription behind any prescription-only item. */
+export interface WalkInInfo {
+  customerName?: string;
+  customerPhone?: string;
+  prescriber?: string;
+  prescriberFacility?: string;
 }
 
 /** A single prescribed medicine line (what the doctor wrote). */
@@ -106,6 +121,76 @@ export interface Medicine {
   unitPrice: number; // selling price at the POS
   costPrice: number; // what the clinic pays the supplier
   stock: number;
+  /** Prescription-only: the walk-in counter needs an outside prescription. */
+  requiresPrescription: boolean;
+  barcode?: string; // scanned at the counter
+  genericName?: string; // active ingredient, so brands search together
+  reorderLevel?: number; // restock trigger for this medicine
+  /** Units in batches that have not expired — what may actually be sold.
+   *  Undefined for medicines with no batches recorded yet (then `stock` rules). */
+  sellable?: number;
+  /** Units sitting in expired batches, blocked from sale. */
+  expired?: number;
+  /** Earliest expiry date still in stock, for the counter's warning badge. */
+  nextExpiry?: string;
+}
+
+/** One clinic location with its own queue, stock and tills. */
+export interface Branch {
+  id: ID;
+  name: string;
+  code: string;
+  address?: string;
+  phone?: string;
+  isMain: boolean;
+  active: boolean;
+}
+
+/** Stock sent from one branch to another. */
+export interface StockTransfer {
+  id: ID;
+  medicineId: ID;
+  fromBranchId: ID;
+  toBranchId: ID;
+  quantity: number;
+  notes?: string;
+  byName?: string;
+  createdAt: string;
+}
+
+/** One delivery of a medicine: what's left of it, and when it expires. */
+export interface MedicineBatch {
+  id: ID;
+  medicineId: ID;
+  batchNumber?: string;
+  expiryDate?: string;
+  quantity: number;
+  costPrice?: number;
+  receivedAt: string;
+  receivedBy?: string;
+  notes?: string;
+  branchId?: ID;
+}
+
+/** A cashier's till session at the pharmacy counter. */
+export interface Shift {
+  id: ID;
+  cashierId: ID;
+  cashierName: string;
+  status: "open" | "closed" | "discrepancy";
+  openedAt: string;
+  closedAt?: string;
+  openingCash: number;
+  openingNotes?: string;
+  closingCashCounted?: number;
+  closingNotes?: string;
+  totalCashSales: number;
+  totalMpesaSales: number;
+  totalCardSales: number;
+  expectedClosingCash?: number;
+  /** Counted cash minus expected: negative is a shortage, positive an overage. */
+  cashShortageOverage?: number;
+  mpesaVariance?: number;
 }
 
 /** One line of a pharmacy sale. Name/price are copied from the catalog at
@@ -284,6 +369,17 @@ export interface ClinicData {
   medicines: Medicine[];
   serviceCatalog: ServiceItem[]; // priced lab / radiology / procedure catalog
   settings: ClinicSettings; // clinic-wide billing mode + consultation fee
+  batches: MedicineBatch[]; // stock deliveries with expiry dates
+  branches: Branch[]; // every clinic location (active and closed)
+  /** Which branch the screens are showing; null = all branches (admins). */
+  viewBranchId: ID | null;
+  /** Can this user switch branches (admins), or are they fixed to theirs? */
+  canSwitchBranch: boolean;
+  transfers?: StockTransfer[]; // recent stock transfers (stock managers)
+  /** The signed-in cashier's open till session, if they have one. */
+  myShift?: Shift | null;
+  /** Till sessions closed recently — the manager's reconciliation list. */
+  shifts?: Shift[];
   expenses: Expense[]; // admin-only; empty for other roles
   cashCounts: CashCount[]; // admin-only; empty for other roles
   mpesaTransactions: MpesaTxn[]; // admin-only; empty for other roles

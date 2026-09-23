@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState, useTransition, type ReactNode } from "react";
+import { useEffect, useRef, useState, useTransition, type ReactNode } from "react";
 import { cn } from "./ui";
 import { useSession } from "./SessionProvider";
 import {
@@ -14,21 +14,26 @@ import {
 import { RouteLoadingOverlay } from "./PageLoadGate";
 import { AiAssistant } from "./AiAssistant";
 import { BrandLogo } from "./BrandLogo";
-import { MenuIcon, XIcon } from "lucide-react";
+import { BranchSwitcher } from "./BranchSwitcher";
+import { MenuIcon, XIcon, LayoutDashboard, Store, Sparkles, Hospital, Users, Wallet, Settings, CalendarDays, Stethoscope, FlaskConical, Pill, Package, ArrowLeftRight, Building2, ChartNoAxesCombined, ClipboardList, UserPlus, ShieldCheck, ScrollText, ReceiptText, type LucideIcon } from "lucide-react";
 
-const PAGE_BG: { prefix: string; img: string }[] = [
-  { prefix: "/dashboard", img: "/images/ward.jpg" },
-  { prefix: "/reports", img: "/images/ward.jpg" },
-  { prefix: "/reception", img: "/images/consultation.jpg" },
-  { prefix: "/doctor", img: "/images/hero-doctor.jpg" },
-  { prefix: "/services", img: "/images/lab.jpg" },
-  { prefix: "/pharmacy", img: "/images/medication.jpg" },
-  { prefix: "/patients", img: "/images/ward.jpg" },
-  { prefix: "/admin", img: "/images/team.jpg" },
-];
+const NAV_ICONS: Record<string, LucideIcon> = {
+  developer: ShieldCheck, "/developer": ShieldCheck,
+  dashboard: LayoutDashboard, "walk-in": Store, inventory: Package,
+  stations: Hospital, patients: Users, money: Wallet, setup: Settings,
+  activity: CalendarDays, "/dashboard": LayoutDashboard, "/walk-in": Store,
+  "/ai-insights": Sparkles, "/reception": UserPlus, "/doctor": Stethoscope,
+  "/services": FlaskConical, "/pharmacy": Pill, "/reports": ChartNoAxesCombined, "/sales": ReceiptText,
+  "/flow": ArrowLeftRight, "/patients": Users, "/activity": CalendarDays,
+  "/admin/medicines": Package, "/admin/transfers": ArrowLeftRight, "/admin/stock-log": ScrollText,
+  "/admin/branches": Building2, "/admin/services": FlaskConical,
+  "/admin/accounting": Wallet, "/admin/reconciliation": ClipboardList,
+  "/admin/users": Users, "/admin/settings": Settings,
+};
 
-function backgroundFor(pathname: string): string | undefined {
-  return PAGE_BG.find((b) => pathname.startsWith(b.prefix))?.img;
+function NavIcon({ name }: { name: string }) {
+  const Icon = NAV_ICONS[name] ?? ClipboardList;
+  return <Icon aria-hidden="true" className="size-[18px] shrink-0" strokeWidth={1.8} />;
 }
 
 /** A section holding a single page is shown as that page — "Reception" reads
@@ -49,7 +54,40 @@ export function AppShell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [navigating, startNavigation] = useTransition();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const mobileMenuRef = useRef<HTMLDivElement>(null);
   const session = useSession();
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const focusable = () => Array.from(mobileMenuRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], select:not([disabled]), input:not([disabled]), [tabindex="0"]') ?? []).filter((element) => element.getClientRects().length > 0);
+    focusable()[0]?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileMenuOpen(false);
+      if (event.key !== "Tab") return;
+      const items = focusable();
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    };
+    const onResize = () => { if (window.innerWidth >= 768) setMobileMenuOpen(false); };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+      previousFocus?.focus();
+    };
+  }, [mobileMenuOpen]);
 
   if (pathname === "/" || pathname === "/login" || !session) {
     return <>{children}</>;
@@ -57,7 +95,6 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const sections = sectionsForRole(session.role);
   const current = sectionForPath(sections, pathname);
-  const bg = backgroundFor(pathname);
 
   // Push inside a transition so `navigating` stays true exactly as long as
   // the next route takes to render — that drives the loading overlay.
@@ -66,8 +103,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       return; // let the browser handle new-tab/window clicks
     }
     e.preventDefault();
-    if (href === pathname) return;
     setMobileMenuOpen(false);
+    if (href === pathname) return;
     startNavigation(() => router.push(href));
   }
 
@@ -79,8 +116,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <>
     {navigating && <RouteLoadingOverlay />}
-    <div className="flex min-h-screen bg-[#f3f8f7] text-zinc-900">
-      <aside className="hidden w-60 shrink-0 flex-col bg-linear-to-b from-teal-950 to-teal-900 p-3.5 text-teal-50 sm:flex print:!hidden">
+    <div className="workspace flex min-h-screen bg-[#f5f7f8] text-zinc-900">
+      <a href="#workspace-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-100 focus:rounded-lg focus:bg-white focus:p-3">Skip to content</a>
+      <aside className="sticky top-0 hidden h-dvh w-56 shrink-0 flex-col overflow-y-auto bg-teal-950 p-4 text-teal-50 md:flex xl:w-60 print:!hidden">
         <div className="mb-4 flex items-center gap-2.5 px-2">
           <BrandMark />
           <div>
@@ -90,6 +128,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <p className="text-xs text-teal-300/80">Clinic Management</p>
           </div>
         </div>
+        <BranchSwitcher className="mb-3" />
         <nav className="flex flex-1 flex-col gap-1">
           {sections.map((section) => {
             const active = current?.key === section.key;
@@ -102,14 +141,16 @@ export function AppShell({ children }: { children: ReactNode }) {
                 key={section.key}
                 href={href}
                 onClick={(e) => navigate(e, href)}
+                aria-current={active ? "page" : undefined}
                 className={cn(
-                  "flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition-colors",
+                  "flex min-h-11 items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition-colors",
+                  section.key === "developer" && "mt-auto",
                   active
                     ? "bg-white/10 text-white shadow-inner shadow-white/5 ring-1 ring-inset ring-white/10"
                     : "text-teal-200/75 hover:bg-white/5 hover:text-white",
                 )}
               >
-                <span className="text-base">{face.icon}</span>
+                <NavIcon name={section.items.length === 1 ? href : section.key} />
                 {face.label}
               </Link>
             );
@@ -125,7 +166,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Mobile top bar */}
-        <header className="flex items-center justify-between bg-teal-950 px-4 py-2.5 text-white sm:hidden print:!hidden">
+        <header className="flex items-center justify-between bg-teal-950 px-4 py-2.5 text-white md:hidden print:!hidden">
           <div className="flex items-center gap-2">
             <BrandMark size="sm" />
             <span className="font-display font-semibold">CarePharm</span>
@@ -141,18 +182,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           </button>
         </header>
 
-        <main className="relative flex-1">
-          {bg && (
-            <>
-              <div
-                aria-hidden
-                className="absolute inset-0 bg-cover bg-center print:hidden"
-                style={{ backgroundImage: `url(${bg})` }}
-              />
-              <div className="absolute inset-0 bg-[#f3f8f7]/93 backdrop-blur-[2px] print:hidden" />
-            </>
-          )}
-          <div className="relative mx-auto w-full max-w-6xl p-3 sm:p-6">
+        <main id="workspace-content" tabIndex={-1} aria-busy={navigating} className="relative min-w-0 flex-1">
+          <div className="relative mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-6 lg:p-8">
             {current && (
               <SectionTabs
                 section={current}
@@ -170,7 +201,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
 
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-80 sm:hidden print:hidden">
+        <div ref={mobileMenuRef} role="dialog" aria-modal="true" aria-label="Navigation" className="fixed inset-0 z-80 md:hidden print:hidden">
           <button
             type="button"
             aria-label="Close navigation"
@@ -196,6 +227,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               </button>
             </div>
 
+            <BranchSwitcher className="mt-4" />
             <nav className="mt-4 flex flex-1 flex-col gap-2 overflow-y-auto">
               {sections.map((section) => {
                 const active = current?.key === section.key;
@@ -209,10 +241,11 @@ export function AppShell({ children }: { children: ReactNode }) {
                     aria-current={active ? "page" : undefined}
                     className={cn(
                       "flex min-h-12 items-center gap-3 rounded-xl px-4 text-sm font-medium",
+                      section.key === "developer" && "mt-auto",
                       active ? "bg-white/15 text-white" : "text-teal-100 hover:bg-white/10",
                     )}
                   >
-                    <span aria-hidden className="text-lg">{face.icon}</span>
+                    <NavIcon name={section.items.length === 1 ? href : section.key} />
                     {face.label}
                   </Link>
                 );
@@ -250,7 +283,7 @@ function SectionTabs({
   if (section.items.length < 2) return null;
 
   return (
-    <nav className="mb-4 flex gap-1 overflow-x-auto rounded-xl bg-white/70 p-1 ring-1 ring-inset ring-teal-900/10 backdrop-blur-sm print:hidden">
+    <nav aria-label="Section navigation" className="mb-7 flex gap-1 overflow-x-auto border-b border-zinc-200 pb-3 print:hidden">
       {section.items.map((item) => {
         const active =
           pathname === item.href || pathname.startsWith(item.href + "/");
@@ -261,13 +294,13 @@ function SectionTabs({
             onClick={(e) => onNavigate(e, item.href)}
             aria-current={active ? "page" : undefined}
             className={cn(
-              "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
+              "flex min-h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium transition-colors",
               active
                 ? "bg-teal-700 text-white shadow-sm"
                 : "text-teal-900/65 hover:bg-teal-900/5 hover:text-teal-900",
             )}
           >
-            <span className="text-base leading-none">{item.icon}</span>
+            <NavIcon name={item.href} />
             {item.label}
           </Link>
         );

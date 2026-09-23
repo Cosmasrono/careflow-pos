@@ -208,6 +208,40 @@ export function patientName(p?: Patient) {
   return p ? `${p.firstName} ${p.lastName}` : "Unknown patient";
 }
 
+/** A pharmacy counter sale, not a patient's clinic visit. It counts towards
+ *  revenue and stock, but never towards visits, patients or visit times. */
+export function isWalkIn(v: Visit): boolean {
+  return v.kind === "walk-in";
+}
+
+/** Where a sale came from: the community pharmacy's walk-in counter, or the
+ *  in-house pharmacy serving a clinic patient. */
+export type SaleSource = "community" | "in-house";
+
+export const SALE_SOURCE_LABELS: Record<SaleSource, string> = {
+  community: "Community pharmacy",
+  "in-house": "In-house (clinic)",
+};
+
+export function saleSource(v: Visit): SaleSource {
+  return isWalkIn(v) ? "community" : "in-house";
+}
+
+/** Clinic visits only — walk-in counter sales left out. */
+export function clinicVisits(data: ClinicData): Visit[] {
+  return data.visits.filter((v) => !isWalkIn(v));
+}
+
+/** Who a visit's money came from, for sales lists: the patient, or the
+ *  walk-in customer (who is not a registered patient). */
+export function payerName(patients: Map<ID, Patient>, v: Visit): string {
+  if (isWalkIn(v)) {
+    const name = v.walkIn?.customerName?.trim();
+    return name ? `Walk-in: ${name}` : "Walk-in customer";
+  }
+  return patientName(patients.get(v.patientId));
+}
+
 export function visitsByStatus(data: ClinicData, ...statuses: Visit["status"][]) {
   const set = new Set(statuses);
   return data.visits

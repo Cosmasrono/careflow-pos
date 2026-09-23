@@ -103,6 +103,16 @@ type SaleItem {
   unitCost   Float  @default(0) // catalog costPrice at checkout, for P&L
 }
 
+// Who bought at the walk-in pharmacy counter, and the outside prescription
+// that authorised any prescription-only medicine in the sale. All optional —
+// an over-the-counter sale needs none of it.
+type WalkInInfo {
+  customerName       String?
+  customerPhone      String?
+  prescriber         String? // doctor who wrote the outside prescription
+  prescriberFacility String? // hospital / clinic it came from
+}
+
 // --- Models --------------------------------------------------------------
 
 // Every staff member (receptionist, nurse, doctor, lab/radiology tech,
@@ -120,7 +130,85 @@ model User {
   pinHash      String?
   role         String // admin | receptionist | nurse | doctor | lab | radiology | pharmacist
   active       Boolean  @default(true)
+  // The branch this person works at. Null = every branch (admins only; other
+  // staff without one are treated as working at the main branch).
+  branchId     String?  @db.ObjectId
   createdAt    DateTime @default(now())
+}
+
+// One clinic location: its own reception queue, doctors, lab, pharmacy stock,
+// walk-in counter and tills. Patients are shared — anyone can visit any branch.
+model Branch {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  name      String   @unique
+  code      String   @unique // short uppercase tag, e.g. "MAIN", "NRB01"
+  address   String?
+  phone     String?
+  // Exactly one branch is main: it owns everything recorded before branches
+  // existed, and writes fall back to it when no branch is chosen.
+  isMain    Boolean  @default(false)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// How many units of a catalog medicine one branch holds. The catalog (name,
+// price) is shared; stock is not. Medicine.stock stays the all-branch total.
+model MedicineStock {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  medicineId String   @db.ObjectId
+  branchId   String   @db.ObjectId
+  quantity   Int      @default(0)
+  updatedAt  DateTime @updatedAt
+
+  @@unique([medicineId, branchId])
+  @@index([branchId])
+}
+
+// The inventory audit trail: one row for every change to stock or to a
+// medicine's price/details — who, what, where, when, and the count after.
+// Written inside the same transaction as the change itself, so nothing can
+// move stock without leaving a row. There is no code path that edits or
+// deletes these rows.
+model InventoryEvent {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  // sale | receive | adjust | write-off | transfer-out | transfer-in |
+  // import | opening | price | edit
+  type         String
+  medicineId   String   @db.ObjectId
+  medicineName String // denormalised so the log reads correctly forever
+  branchId     String?  @db.ObjectId
+  quantity     Int      @default(0) // signed change in units (0 for price/edit)
+  stockAfter   Int? // the branch's count right after the change
+  details      String? // e.g. "Count set 50 → 42", "Price KSh 20 → 15"
+  reference    String? // visit / batch / transfer the change belongs to
+  byName       String?
+  byId         String?  @db.ObjectId
+  // Raised automatically on changes worth a second look (manual decreases,
+  // big corrections, write-offs, price cuts, selling below cost).
+  flagged      Boolean  @default(false)
+  flagReason   String?
+  createdAt    DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([branchId, createdAt])
+  @@index([medicineId, createdAt])
+  @@index([flagged, createdAt])
+}
+
+// Stock sent from one branch to another. Batches move with their batch number
+// and expiry, earliest-expiring first.
+model StockTransfer {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  medicineId   String   @db.ObjectId
+  fromBranchId String   @db.ObjectId
+  toBranchId   String   @db.ObjectId
+  quantity     Int
+  notes        String?
+  byName       String?
+  createdAt    DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 // A single-use password-reset link. We store only the SHA-256 of the token;
@@ -167,9 +255,19 @@ model Visit {
   payments         VisitPayment[] // every payment event on the visit
   payment          Payment? // legacy single-payment (old records only)
   saleItems        SaleItem[] // what the pharmacy actually sold at checkout
+  // "walk-in" = a counter sale with no clinic journey (it's attached to the
+  // shared walk-in patient record). null = an ordinary clinic visit.
+  kind             String?
+  walkIn           WalkInInfo?
+  // The till session that took the money, for end-of-shift reconciliation.
+  shiftId          String?        @db.ObjectId
+  // The clinic location this visit (or counter sale) happened at.
+  branchId         String?        @db.ObjectId
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
   orders           Order[]
+
+  @@index([branchId])
 }
 
 // One Daraja STK push. Created when the pharmacist requests payment; settled
@@ -196,7 +294,92 @@ model Medicine {
   unitPrice Float // selling price at the POS
   costPrice Float    @default(0) // what the clinic pays the supplier
   stock     Int      @default(0)
+  // Prescription-only medicine (PPB schedule): the walk-in counter won't sell
+  // it without an outside prescription being recorded.
+  requiresPrescription Boolean?
+  // Scanned at the counter. Not @unique: MongoDB unique indexes treat missing
+  // values as duplicates, which would allow only one medicine without one.
+  barcode      String?
+  // Active ingredient, so "paracetamol" finds Panadol, Hedex and the generic.
+  genericName  String?
+  // Restock trigger for this specific medicine (falls back to a global level).
+  reorderLevel Int?
   createdAt DateTime @default(now())
+  batches   MedicineBatch[]
+
+  @@index([barcode])
+  @@index([genericName])
+}
+
+// One delivery of a medicine: its batch number, expiry and what's left of it.
+// Sales draw down the earliest-expiring batch first (FEFO) and expired stock
+// is never sold. `Medicine.stock` stays the total the counter sells against.
+model MedicineBatch {
+  id          String    @id @default(auto()) @map("_id") @db.ObjectId
+  medicineId  String    @db.ObjectId
+  medicine    Medicine  @relation(fields: [medicineId], references: [id], onDelete: Cascade)
+  branchId    String?   @db.ObjectId // which branch's shelf it sits on
+  batchNumber String?
+  expiryDate  DateTime?
+  quantity    Int       @default(0)
+  costPrice   Float?
+  receivedAt  DateTime  @default(now())
+  receivedBy  String? // staff name at the time of receiving
+  notes       String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([medicineId])
+  @@index([expiryDate])
+}
+
+// One AI inventory analysis: a demand forecast and reorder advice per
+// medicine, plus an audit of payments against sales. Only the newest is
+// shown; older runs are kept so forecasts can later be checked against what
+// actually sold.
+model AiInsight {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  summary      String
+  paymentAudit String?
+  // [{ medicineId, predictedDemandNext30Days, recommendedReorderQuantity,
+  //    stockoutRisk, expiryRisk, confidence, reasoning, snapshot{...} }]
+  predictions  Json
+  // The payment totals the audit was based on, so the numbers can be shown.
+  paymentSnapshot Json?
+  model        String?
+  generatedBy  String?
+  // The branch analysed; null = all branches together.
+  branchId     String?  @db.ObjectId
+  createdAt    DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// A cashier's till session at the pharmacy counter: opened with a cash float,
+// closed with a physical count. The difference between the cash the system
+// expected and the cash actually counted is the shortage or overage.
+model Shift {
+  id                  String    @id @default(auto()) @map("_id") @db.ObjectId
+  cashierId           String    @db.ObjectId
+  cashierName         String
+  branchId            String?   @db.ObjectId // the branch whose drawer this is
+  status              String    @default("open") // open | closed | discrepancy
+  openedAt            DateTime  @default(now())
+  closedAt            DateTime?
+  openingCash         Float     @default(0)
+  openingNotes        String?
+  closingCashCounted  Float?
+  closingNotes        String?
+  totalCashSales      Float     @default(0)
+  totalMpesaSales     Float     @default(0)
+  totalCardSales      Float     @default(0)
+  expectedClosingCash Float?
+  cashShortageOverage Float?
+  mpesaVariance       Float?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([cashierId, status])
 }
 
 // A running cost of the clinic (rent, salaries, utilities…) logged by an
@@ -263,11 +446,15 @@ model Order {
   results       LabResult[]
   result        String?
   meds          Med[]
+  // Copied from the visit, so each branch's lab and pharmacy see only their own.
+  branchId      String?     @db.ObjectId
   createdAt     DateTime    @default(now())
   // Lets screens fetch only orders that changed since their last refresh.
   // Optional because orders written before this field existed don't have it.
   updatedAt     DateTime?   @updatedAt
   completedAt   DateTime?
+
+  @@index([branchId])
 }
 
 // Singleton clinic-wide settings. Read via `findFirst` and created lazily on
@@ -278,6 +465,10 @@ model ClinicSettings {
   id              String   @id @default(auto()) @map("_id") @db.ObjectId
   billingMode     String   @default("per-stage") // per-stage | pay-at-end
   consultationFee Float    @default(0)
+  // The developer's master switch: while locked, no clinic account can sign
+  // in or work — they see the lock message (maintenance, unpaid subscription…).
+  systemLocked    Boolean?
+  lockMessage     String?
   updatedAt       DateTime @updatedAt
   updatedById     String?  @db.ObjectId
 }

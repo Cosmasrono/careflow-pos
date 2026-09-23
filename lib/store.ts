@@ -31,6 +31,13 @@ const EMPTY: ClinicData = {
     consultationFee: 0,
     updatedAt: new Date(0).toISOString(),
   },
+  batches: [],
+  branches: [],
+  viewBranchId: null,
+  canSwitchBranch: false,
+  transfers: [],
+  myShift: null,
+  shifts: [],
   expenses: [],
   cashCounts: [],
   mpesaTransactions: [],
@@ -75,6 +82,21 @@ function upsertById<T extends { id: ID }>(prev: T[], changes: T[], newestFirst =
   return newestFirst ? [...added.reverse(), ...next] : [...next, ...added];
 }
 
+/** Fields merged record-by-record, plus sync bookkeeping. */
+const INCREMENTAL_KEYS = new Set([
+  "patients",
+  "visits",
+  "orders",
+  "mpesaTransactions",
+  "syncedAt",
+  "partial",
+]);
+
+/** Everything in the dataset that arrives whole on every response. */
+function wholeParts(d: ClinicData): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(d).filter(([k]) => !INCREMENTAL_KEYS.has(k)));
+}
+
 /** Adopt a server response: a full dataset replaces everything; a partial one
  *  is merged into what the screen already has. */
 function mergeData(prev: ClinicData, next: ClinicData): ClinicData {
@@ -86,13 +108,10 @@ function mergeData(prev: ClinicData, next: ClinicData): ClinicData {
   const mpesaTransactions = upsertById(prev.mpesaTransactions, next.mpesaTransactions, true);
   // Small tables always arrive whole.
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-  const smallSame =
-    same(prev.doctors, next.doctors) &&
-    same(prev.medicines, next.medicines) &&
-    same(prev.serviceCatalog, next.serviceCatalog) &&
-    same(prev.settings, next.settings) &&
-    same(prev.expenses, next.expenses) &&
-    same(prev.cashCounts, next.cashCounts);
+  // Everything outside the four incremental lists arrives whole each time —
+  // any of it changing (a till opened, a batch received, the branch switched)
+  // has to reach the screen, so compare all of it, not a hand-picked few.
+  const smallSame = same(wholeParts(prev), wholeParts(next));
   if (
     smallSame &&
     patients === prev.patients &&
@@ -178,6 +197,12 @@ const ACTION_SUCCESS_MESSAGES: Record<string, string> = {
   toggleMedDispensed: "Medicine status updated.",
   dispenseAndClose: "Visit closed.",
   checkoutVisit: "Payment recorded and visit closed.",
+  sellWalkIn: "Walk-in sale recorded.",
+  openShift: "Till opened.",
+  closeShift: "Till closed.",
+  receiveStock: "Stock received.",
+  writeOffBatch: "Batch written off.",
+  transferStock: "Stock transferred.",
   payCharges: "Payment recorded.",
   addMedicine: "Medicine added to catalog.",
   updateMedicine: "Medicine updated.",
@@ -246,6 +271,24 @@ export function useClinic(): ClinicData {
 
 export function refresh() {
   return hydrate();
+}
+
+/** Admins: look at another branch (or "all"). Every list on screen belongs to
+ *  the old branch, so the whole dataset is reloaded rather than merged. */
+export async function switchBranch(branchId: ID | "all") {
+  const res = await fetch("/api/branches", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ branchId }),
+  });
+  if (!res.ok) {
+    notify("error", "Could not switch branch.");
+    return;
+  }
+  cursor = undefined;
+  version++; // any refresh still in flight belongs to the old branch
+  inFlight = false;
+  await hydrate();
 }
 
 // Pick the most recently created open visit for a patient out of a dataset.
@@ -385,6 +428,10 @@ export async function addMedicine(input: {
   unitPrice: number;
   costPrice?: number;
   stock: number;
+  requiresPrescription?: boolean;
+  genericName?: string;
+  barcode?: string;
+  reorderLevel?: number;
 }) {
   const { error } = await act("addMedicine", input);
   return error;
@@ -401,6 +448,10 @@ export async function updateMedicine(
     unitPrice?: number;
     costPrice?: number;
     stock?: number;
+    requiresPrescription?: boolean;
+    genericName?: string;
+    barcode?: string;
+    reorderLevel?: number;
   },
 ) {
   const { error } = await act("updateMedicine", { id, ...changes });
@@ -513,5 +564,69 @@ export async function checkoutVisit(
     reference,
     items,
   });
+  return error;
+}
+
+/** Walk-in counter: sell over the counter with no clinic visit. Returns an
+ *  error message on rejection, else null. */
+export async function sellWalkIn(input: {
+  method: PaymentMethod;
+  reference?: string;
+  items: { medicineId: ID; quantity: number }[];
+  customerName?: string;
+  customerPhone?: string;
+  prescriber?: string;
+  prescriberFacility?: string;
+}) {
+  const { error } = await act("sellWalkIn", input);
+  return error;
+}
+
+/** Open this cashier's till with a cash float. */
+export async function openShift(openingCash: number, openingNotes?: string) {
+  const { error } = await act("openShift", { openingCash, openingNotes });
+  return error;
+}
+
+/** Close the till against a counted drawer. Returns the reconciliation (or an
+ *  error message) so the cashier sees the shortage/overage straight away. */
+export async function closeShift(closingCashCounted: number, closingNotes?: string) {
+  const { data, error } = await act("closeShift", {
+    closingCashCounted,
+    closingNotes,
+  });
+  if (error) return { error };
+  // The closed till is the newest one in the refreshed list.
+  return { shift: data?.shifts?.[0] ?? null };
+}
+
+/** Book a delivery into stock as a batch with its own expiry date. */
+export async function receiveStock(input: {
+  medicineId: ID;
+  quantity: number;
+  batchNumber?: string;
+  expiryDate?: string;
+  costPrice?: number;
+  notes?: string;
+}) {
+  const { error } = await act("receiveStock", input);
+  return error;
+}
+
+/** Send stock from one branch to another (batches keep their expiry). */
+export async function transferStock(input: {
+  medicineId: ID;
+  fromBranchId: ID;
+  toBranchId: ID;
+  quantity: number;
+  notes?: string;
+}) {
+  const { error } = await act("transferStock", input);
+  return error;
+}
+
+/** Take an expired or damaged batch off the shelf. */
+export async function writeOffBatch(batchId: ID, reason?: string) {
+  const { error } = await act("writeOffBatch", { batchId, reason });
   return error;
 }

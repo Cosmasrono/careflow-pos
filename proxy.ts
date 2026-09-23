@@ -4,7 +4,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { SESSION_COOKIE, verifySession } from "@/lib/auth/jwt";
-import { canAccess, hasPermission, homeForRole } from "@/lib/auth/roles";
+import { canAccess, canView, hasPermission, homeForRole } from "@/lib/auth/roles";
 
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
@@ -48,9 +48,25 @@ export async function proxy(req: NextRequest) {
   }
 
   if (isApi) {
+    // The developer account is view-only. One guard for every API: reads
+    // pass; the only writes allowed are its own console's on/off switches,
+    // switching which branch it is viewing, and asking the AI assistant.
+    if (session.role === "developer" && req.method !== "GET" && req.method !== "HEAD") {
+      const allowed =
+        pathname === "/api/developer" ||
+        (pathname === "/api/branches" && req.method === "PUT") ||
+        (pathname === "/api/ai" && req.method === "POST");
+      if (!allowed) {
+        return NextResponse.json(
+          { error: "Developer access is view-only — it can't change clinic data." },
+          { status: 403 },
+        );
+      }
+      return NextResponse.next();
+    }
     if (
       pathname.startsWith("/api/users") &&
-      !hasPermission(session.role, "users.manage")
+      !canView(session.role, "users.manage")
     ) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }

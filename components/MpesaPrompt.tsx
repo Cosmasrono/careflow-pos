@@ -30,6 +30,9 @@ export interface StkRequest {
    *  lines it is holding the patient for. Omit to include everything unpaid. */
   chargeIds?: string[];
   items?: { medicineId: string; quantity: number }[];
+  /** Walk-in counter sale: the outside prescription behind any
+   *  prescription-only item, checked before the customer is charged. */
+  walkIn?: { prescriber?: string; prescriberFacility?: string };
 }
 
 // The server settles stale pushes after 2 minutes; this backstop only fires

@@ -13,7 +13,7 @@ export const metadata: Metadata = {
   description: "Connect patient records, consultations, prescriptions, pharmacy stock and payments. Discover CarePharm for your clinic, pharmacy or medical practice.",
 };
 
-const DEMO_VIDEO_ID = "Z0E-YOhU7tE";
+const DEMO_VIDEO_ID = "ix0TQi1eZVU";
 const DEMO_VIDEO_URL = `https://www.youtube.com/watch?v=${DEMO_VIDEO_ID}`;
 
 const NAV_LINKS: [string, string][] = [

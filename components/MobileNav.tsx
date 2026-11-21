@@ -36,6 +36,7 @@ export function MobileNav({ links }: { links: [href: string, label: string][] })
             <a
               key={href}
               href={href}
+              {...(href.startsWith("http") && { target: "_blank", rel: "noopener noreferrer" })}
               onClick={() => setOpen(false)}
               className="block border-b border-teal-950/5 py-3 text-base font-medium text-zinc-700 last:border-0 hover:text-teal-700"
             >

@@ -46,8 +46,7 @@ export interface MedicinePrediction {
 async function authorise() {
   const session = await getSession();
   if (!session) return { error: NextResponse.json({ error: "Unauthorized" }, { status: 401 }) };
-  // Stock managers (pharmacists), admins, and the developer (view only — its
-  // POST is refused before it gets here).
+ 
   if (
     !canView(session.role, "clinic.medicine.manage") &&
     !hasPermission(session.role, "clinic.finance.manage")
@@ -86,7 +85,7 @@ export async function GET() {
   });
 }
 
-/** Payments taken in the window, split by method and by where the sale came
+/** Payments taken in the window, split bya method and by where the sale came
  *  from, against what those payments were for. */
 function paymentSnapshot(
   visits: {

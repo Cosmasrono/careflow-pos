@@ -1,8 +1,3 @@
-// PayHero posts the STK result here when PAYHERO_CALLBACK_URL points to this
-// public HTTPS route. Polling also works, so local dev does not require this.
-//
-// Reached unauthenticated because PayHero has no session.
-
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 

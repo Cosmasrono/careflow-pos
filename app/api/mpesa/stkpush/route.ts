@@ -4,6 +4,8 @@
 // pushed amount always matches what checkoutVisit / payCharges will settle.
 // Reception passes `chargeIds` to bill only the lines its gate is holding the
 // patient for; the pharmacy omits them and sweeps up everything outstanding.
+// A split bill (part M-Pesa, part cash) passes `splitAmount`: the M-Pesa
+// slice, which must be a whole-shilling amount below the bill it is part of.
 // GET: tells the POS whether PayHero credentials are configured.
 
 import { NextResponse } from "next/server";
@@ -35,6 +37,7 @@ export async function POST(req: Request) {
       items?: { medicineId: string; quantity: number }[];
       // Walk-in counter: the outside prescription behind prescription-only items.
       walkIn?: { prescriber?: string; prescriberFacility?: string };
+      splitAmount?: number;
     };
 
     const phone = normalizePhone(body.phone ?? "");
@@ -99,6 +102,16 @@ export async function POST(req: Request) {
       amount += item.quantity * med.unitPrice;
     }
     amount = Math.max(1, Math.round(amount));
+    if (body.splitAmount !== undefined) {
+      const part = Number(body.splitAmount);
+      if (!Number.isInteger(part) || part < 1 || part >= amount) {
+        return NextResponse.json(
+          { error: "The M-Pesa part must be whole shillings and less than the bill." },
+          { status: 400 },
+        );
+      }
+      amount = part;
+    }
 
     // A push the POS gave up on can still settle late. If this phone already
     // paid this amount recently and the money was never tied to a visit,
@@ -125,7 +138,7 @@ export async function POST(req: Request) {
     const push = await stkPush({
       phone,
       amount,
-      accountReference: body.accountReference ?? "CarePharm",
+      accountReference: body.accountReference ?? "Afya Point",
       description: items.length > 0 ? "Pharmacy" : "Clinic fees",
     });
     if (!push.ok || !push.checkoutRequestId) {

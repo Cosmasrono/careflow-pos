@@ -2,6 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import type {
+  AppointmentStatus,
   ClinicData,
   Gender,
   ID,
@@ -11,6 +12,7 @@ import type {
   OrderType,
   Patient,
   PaymentMethod,
+  PaymentPart,
   Priority,
   Visit,
   Vitals,
@@ -19,6 +21,8 @@ import { notify } from "./toast";
 
 const EMPTY: ClinicData = {
   doctors: [],
+  doctorRoster: [],
+  appointments: [],
   patients: [],
   visits: [],
   orders: [],
@@ -192,7 +196,7 @@ const ACTION_SUCCESS_MESSAGES: Record<string, string> = {
   addServiceOrder: "Service order added.",
   addPrescription: "Prescription saved.",
   startServiceOrder: "Service order marked in progress.",
-  completeServiceOrder: "Result saved and patient returned to doctor.",
+  completeServiceOrder: "Report sent to the doctor.",
   sendToPharmacy: "Patient sent to pharmacy.",
   toggleMedDispensed: "Medicine status updated.",
   dispenseAndClose: "Visit closed.",
@@ -213,6 +217,10 @@ const ACTION_SUCCESS_MESSAGES: Record<string, string> = {
   deleteExpense: "Expense deleted.",
   recordCashCount: "Cash count saved.",
   updateSettings: "Settings updated.",
+  bookAppointment: "Appointment booked.",
+  rescheduleAppointment: "Appointment moved.",
+  setAppointmentStatus: "Appointment updated.",
+  resendAppointmentEmail: "Appointment email sent.",
 };
 
 /** Send a mutation, adopt the fresh dataset, and return it so callers can pick
@@ -311,6 +319,7 @@ export async function registerPatient(input: {
   gender: Gender;
   age: number;
   phone: string;
+  email?: string;
   assignedDoctorId?: ID;
 }): Promise<
   { error: string } | { patient: Patient; visit: Visit | undefined }
@@ -397,7 +406,7 @@ export function addPrescription(
  *  radiology and procedures send free-text `result`. */
 export async function completeServiceOrder(
   orderId: ID,
-  input: { result?: string; results?: LabResult[] },
+  input: { result?: string; results?: LabResult[]; report?: string },
 ) {
   const { error } = await act("completeServiceOrder", { orderId, ...input });
   return error;
@@ -519,6 +528,7 @@ export async function payCharges(input: {
   chargeIds: ID[];
   method: PaymentMethod;
   reference?: string;
+  parts?: PaymentPart[]; // split bill: one slice per method
 }) {
   const { error } = await act("payCharges", input);
   return error;
@@ -557,12 +567,14 @@ export async function checkoutVisit(
   method: PaymentMethod,
   reference: string,
   items: { medicineId: ID; quantity: number }[],
+  parts?: PaymentPart[], // split bill: one slice per method
 ) {
   const { error } = await act("checkoutVisit", {
     visitId,
     method,
     reference,
     items,
+    parts,
   });
   return error;
 }
@@ -572,6 +584,7 @@ export async function checkoutVisit(
 export async function sellWalkIn(input: {
   method: PaymentMethod;
   reference?: string;
+  parts?: PaymentPart[]; // split bill: one slice per method
   items: { medicineId: ID; quantity: number }[];
   customerName?: string;
   customerPhone?: string;
@@ -579,6 +592,43 @@ export async function sellWalkIn(input: {
   prescriberFacility?: string;
 }) {
   const { error } = await act("sellWalkIn", input);
+  return error;
+}
+
+/** Book a visit for later; the patient is emailed. Returns an error message
+ *  on rejection (e.g. the doctor is already booked then), else null. */
+export async function bookAppointment(input: {
+  patientId: ID;
+  doctorId?: ID;
+  scheduledAt: string; // ISO
+  reason: string;
+  notes?: string;
+  visitId?: ID; // set when a doctor books a follow-up from a consultation
+  email?: string; // saved to the patient if given
+}) {
+  const { error } = await act("bookAppointment", input);
+  return error;
+}
+
+export async function rescheduleAppointment(input: {
+  id: ID;
+  scheduledAt: string; // ISO
+  doctorId?: ID;
+}) {
+  const { error } = await act("rescheduleAppointment", input);
+  return error;
+}
+
+export async function setAppointmentStatus(
+  id: ID,
+  status: Exclude<AppointmentStatus, "booked">,
+) {
+  const { error } = await act("setAppointmentStatus", { id, status });
+  return error;
+}
+
+export async function resendAppointmentEmail(id: ID, email?: string, reminder = false) {
+  const { error } = await act("resendAppointmentEmail", { id, email, reminder });
   return error;
 }
 

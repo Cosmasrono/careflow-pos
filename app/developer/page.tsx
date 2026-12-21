@@ -3,8 +3,9 @@
 // The developer console — the software vendor's view of a clinic's system.
 // It shows everything (branches, accounts, money, stock and till alerts,
 // integrations) and offers only on/off switches: the whole system, a branch,
-// a branch's staff, or a single account. Clinic data can't be changed here or
-// anywhere else from this account.
+// a branch's staff, or a single account — plus the monthly subscription, where
+// time can be added by hand. Clinic data can't be changed here or anywhere
+// else from this account.
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -17,7 +18,13 @@ import type { BranchStats } from "@/lib/server/branch-stats";
 import { BRANCHES_ENABLED } from "@/lib/features";
 
 interface ConsoleData {
-  system: { locked: boolean; message: string | null; rawMessage: string | null };
+  system: {
+    locked: boolean;
+    reason: "manual" | "subscription" | null;
+    message: string | null;
+    rawMessage: string | null;
+  };
+  subscription: SubscriptionInfo;
   integrations: { database: boolean; mpesa: boolean; ai: boolean; email: boolean };
   totals: {
     branches: number;
@@ -56,6 +63,31 @@ interface ConsoleData {
     role: string;
     active: boolean;
     branchId: string | null;
+  }[];
+}
+
+interface SubscriptionInfo {
+  state: "active" | "due-soon" | "overdue" | "expired";
+  fee: number;
+  paidUntil: string;
+  lockAt: string;
+  daysLeft: number;
+  warnDays: number;
+  graceDays: number;
+  payConfigured: boolean;
+  payments: {
+    id: string;
+    method: string;
+    amount: number;
+    months: number;
+    days: number;
+    status: string;
+    receipt: string | null;
+    phone: string | null;
+    byName: string | null;
+    detail: string | null;
+    paidUntil: string | null;
+    createdAt: string;
   }[];
 }
 
@@ -168,7 +200,11 @@ export default function DeveloperConsolePage() {
             data.system.locked ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800",
           )}
         >
-          {data.system.locked ? "● System locked for all clinic staff" : "● System running"}
+          {data.system.locked
+            ? data.system.reason === "subscription"
+              ? "● System locked — subscription unpaid"
+              : "● System locked for all clinic staff"
+            : "● System running"}
         </span>
         <button
           onClick={() => void load()}
@@ -337,6 +373,23 @@ export default function DeveloperConsolePage() {
         </div>
       </Card>
       )}
+
+      <SubscriptionCard
+        // A new stored price resets the price field.
+        key={data.subscription.fee}
+        sub={data.subscription}
+        busy={busy === "subscription"}
+        onAdd={(months, days, label) =>
+          void toggle("subscription", { action: "addSubscriptionTime", months, days }, `${label} added to the subscription.`)
+        }
+        onSetFee={(fee) =>
+          void toggle(
+            "subscription",
+            { action: "setSubscriptionFee", fee },
+            `Subscription price set to KES ${fee.toLocaleString("en-KE")} a month.`,
+          )
+        }
+      />
 
       <div className="grid gap-6 lg:grid-cols-2">
         <SystemLockCard
@@ -525,6 +578,194 @@ function SystemLockCard({
             {busy ? "Switching off…" : "Switch system off"}
           </Button>
         )}
+      </div>
+    </Card>
+  );
+}
+
+const SUB_STATE: Record<SubscriptionInfo["state"], { label: string; tone: string }> = {
+  active: { label: "Paid up", tone: "bg-emerald-100 text-emerald-800" },
+  "due-soon": { label: "Renewal due soon", tone: "bg-amber-100 text-amber-800" },
+  overdue: { label: "Overdue — in grace days", tone: "bg-rose-100 text-rose-800" },
+  expired: { label: "Expired — system locked", tone: "bg-rose-600 text-white" },
+};
+
+function shortDate(iso: string) {
+  return new Date(iso).toLocaleDateString("en-KE", { day: "numeric", month: "short", year: "numeric" });
+}
+
+/** The monthly subscription: where it stands, what has been paid, and adding
+ *  time by hand (cash received, a free month, a few days' grace). Clinic
+ *  admins pay by M-Pesa from their own screens. */
+function SubscriptionCard({
+  sub,
+  busy,
+  onAdd,
+  onSetFee,
+}: {
+  sub: SubscriptionInfo;
+  busy: boolean;
+  onAdd: (months: number, days: number, label: string) => void;
+  onSetFee: (fee: number) => void;
+}) {
+  const s = SUB_STATE[sub.state];
+  const [feeDraft, setFeeDraft] = useState(String(sub.fee));
+  const draftFee = Number(feeDraft);
+  const feeValid = Number.isInteger(draftFee) && draftFee >= 1 && draftFee <= 1_000_000;
+  const feeChanged = feeValid && draftFee !== sub.fee;
+  const fee = `KES ${sub.fee.toLocaleString("en-KE")}`;
+  const received = sub.payments
+    .filter((p) => p.method === "mpesa" && p.status === "success")
+    .reduce((sum, p) => sum + p.amount, 0);
+  const add = (months: number, days: number, label: string) =>
+    confirm(`Add ${label} to the subscription without a payment?`) && onAdd(months, days, label);
+
+  return (
+    <Card className={cn(sub.state === "expired" && "border-rose-300 bg-rose-50/40")}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-bold text-zinc-800">Subscription</h2>
+          <p className="text-xs text-zinc-500">
+            {fee} per month (you set the price below), paid by the clinic admin through M-Pesa. Admins are reminded {sub.warnDays} days
+            before it runs out; {sub.graceDays} days after, the system locks for staff until it is paid.
+          </p>
+        </div>
+        <span className={cn("rounded-full px-3 py-1 text-xs font-bold", s.tone)}>{s.label}</span>
+      </div>
+
+      <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
+        <Tile label="Plan" value={fee} hint="per month" />
+        <Tile
+          label="Paid up to"
+          value={shortDate(sub.paidUntil)}
+          hint={
+            sub.daysLeft > 0
+              ? `${sub.daysLeft} day${sub.daysLeft === 1 ? "" : "s"} left`
+              : sub.state === "expired"
+                ? `Locked since ${shortDate(sub.lockAt)}`
+                : `Locks ${shortDate(sub.lockAt)}`
+          }
+          tone={sub.state === "active" ? "good" : sub.state === "due-soon" ? undefined : "bad"}
+        />
+        <Tile label="Received by M-Pesa" value={`KES ${received.toLocaleString("en-KE")}`} hint={`Last ${sub.payments.length} entries`} />
+        <Tile
+          label="M-Pesa payments"
+          value={sub.payConfigured ? "On" : "Not set up"}
+          hint={sub.payConfigured ? "Admins can pay" : "Set SUBSCRIPTION_PAYHERO_CHANNEL_ID"}
+          tone={sub.payConfigured ? "good" : "bad"}
+        />
+      </div>
+
+      <form
+        className="mt-4 flex flex-wrap items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (
+            feeChanged &&
+            confirm(
+              `Charge KES ${draftFee.toLocaleString("en-KE")} a month from now on? Admins pay this on their next renewal.`,
+            )
+          )
+            onSetFee(draftFee);
+        }}
+      >
+        <label className="flex flex-col gap-1 text-xs font-semibold text-zinc-600">
+          Monthly price (KES)
+          <input
+            className={cn(inputClass, "w-36")}
+            inputMode="numeric"
+            value={feeDraft}
+            onChange={(e) => setFeeDraft(e.target.value.replace(/[^\d]/g, ""))}
+          />
+        </label>
+        <Button size="sm" type="submit" disabled={busy || !feeChanged}>
+          {busy ? "Saving…" : "Set price"}
+        </Button>
+        {!feeValid && feeDraft !== "" && (
+          <span className="text-xs text-rose-700">Whole shillings, 1 to 1,000,000.</span>
+        )}
+        {feeChanged && (
+          <span className="text-xs text-zinc-500">
+            Admins will pay KES {draftFee.toLocaleString("en-KE")} per month.
+          </span>
+        )}
+      </form>
+
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <span className="text-xs font-semibold text-zinc-600">Add time by hand:</span>
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => add(0, 7, "7 days")}>
+          +7 days grace
+        </Button>
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => add(1, 0, "1 month")}>
+          +1 month (paid in cash)
+        </Button>
+      </div>
+
+      <div className="mt-4 max-h-64 overflow-auto rounded-xl border border-zinc-100">
+        <table className="w-full text-left text-xs">
+          <thead className="sticky top-0 bg-zinc-50 text-zinc-500">
+            <tr>
+              <th className="px-3 py-2 font-semibold">When</th>
+              <th className="px-3 py-2 font-semibold">How</th>
+              <th className="px-3 py-2 font-semibold">For</th>
+              <th className="px-3 py-2 font-semibold">Amount</th>
+              <th className="px-3 py-2 font-semibold">Status</th>
+              <th className="px-3 py-2 font-semibold">Paid up to</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sub.payments.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-3 py-4 text-center text-zinc-400">
+                  No payments yet.
+                </td>
+              </tr>
+            ) : (
+              sub.payments.map((p) => (
+                <tr key={p.id} className="border-t border-zinc-100">
+                  <td className="px-3 py-2 text-zinc-600">{new Date(p.createdAt).toLocaleString("en-KE", { dateStyle: "medium", timeStyle: "short" })}</td>
+                  <td className="px-3 py-2">
+                    {p.method === "mpesa" ? (
+                      <>
+                        M-Pesa{p.byName ? ` · ${p.byName}` : ""}
+                        {p.receipt && <span className="block font-mono text-[10px] text-zinc-400">{p.receipt}</span>}
+                      </>
+                    ) : (
+                      <span title={p.detail ?? undefined}>By hand</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-2">
+                    {[p.months ? `${p.months} mo` : null, p.days ? `${p.days} d` : null].filter(Boolean).join(" + ")}
+                  </td>
+                  <td className="px-3 py-2">{p.amount ? `KES ${p.amount.toLocaleString("en-KE")}` : "—"}</td>
+                  <td className="px-3 py-2">
+                    <span
+                      className={cn(
+                        "rounded-full px-2 py-0.5 font-semibold",
+                        p.status === "success"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : p.status === "failed"
+                            ? "bg-rose-100 text-rose-800"
+                            : "bg-zinc-100 text-zinc-600",
+                      )}
+                      title={p.status === "failed" ? (p.detail ?? undefined) : undefined}
+                    >
+                      {p.status === "success" ? "Paid" : p.status === "failed" ? "Failed" : "Waiting"}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-zinc-600">
+                    {p.paidUntil ? shortDate(p.paidUntil) : "—"}
+                    {p.status === "success" && (
+                      <Link href={`/profile/receipts/${p.id}`} className="ml-2 font-semibold text-teal-700 hover:underline">
+                        Receipt
+                      </Link>
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
       </div>
     </Card>
   );

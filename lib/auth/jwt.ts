@@ -3,6 +3,7 @@
 // import here, so this is safe to use from middleware.
 
 import { SignJWT, jwtVerify } from "jose";
+import { DEVELOPER_ID, isDeveloperIdentity } from "./developer-identity";
 import type { Role, SessionUser } from "./roles";
 
 export const SESSION_COOKIE = "clinic_session";
@@ -29,6 +30,14 @@ export async function verifySession(token: string): Promise<SessionUser | null> 
   try {
     const { payload } = await jwtVerify(token, secret());
     if (!payload.sub || !payload.role) return null;
+    // There is one developer account. A developer session is only honoured
+    // for that account's id and email — never for any other sign-in.
+    if (
+      payload.role === "developer" &&
+      (payload.sub !== DEVELOPER_ID || !isDeveloperIdentity(payload.username as string))
+    ) {
+      return null;
+    }
     return {
       id: payload.sub,
       username: payload.username as string,

@@ -12,6 +12,7 @@ import type {
   Gender,
   Patient,
   PaymentMethod,
+  PaymentPart,
   Priority,
   Visit,
 } from "@/lib/types";
@@ -44,6 +45,7 @@ import {
   visitsAwaitingPayment,
 } from "@/lib/selectors";
 import { StkBanner, useStkEnabled, useStkPush } from "@/components/MpesaPrompt";
+import { SplitPayment } from "@/components/SplitPayment";
 
 /**
  * Reception is split into tabs so the receptionist only ever sees one job at
@@ -448,6 +450,7 @@ const emptyDetails = {
   gender: "female" as Gender,
   age: "",
   phone: "",
+  email: "",
 };
 
 function RegisterForm({
@@ -487,6 +490,7 @@ function RegisterForm({
       gender: details.gender,
       age: Number(details.age) || 0,
       phone: details.phone,
+      email: details.email.trim() || undefined,
       assignedDoctorId: doctorId,
     });
     setSubmitting(false);
@@ -559,16 +563,23 @@ function RegisterForm({
           onChange={setField("age")}
         />
       </Field>
-      <div className="col-span-1 sm:col-span-2">
-        <Field label="Phone">
-          <input
-            className={inputClass}
-            value={details.phone}
-            onChange={setField("phone")}
-            placeholder="07xx xxx xxx"
-          />
-        </Field>
-      </div>
+      <Field label="Phone">
+        <input
+          className={inputClass}
+          value={details.phone}
+          onChange={setField("phone")}
+          placeholder="07xx xxx xxx"
+        />
+      </Field>
+      <Field label="Email (optional, for appointment emails)">
+        <input
+          className={inputClass}
+          type="email"
+          value={details.email}
+          onChange={setField("email")}
+          placeholder="name@example.com"
+        />
+      </Field>
       <div className="col-span-1 sm:col-span-2">
         <DoctorPicker value={doctorId} onChange={setDoctorId} />
       </div>
@@ -646,6 +657,8 @@ function PaymentCard({
   stkEnabled: boolean;
 }) {
   const [method, setMethod] = useState<PaymentMethod>("cash");
+  // Part M-Pesa / card, rest cash — handled by the SplitPayment panel.
+  const [split, setSplit] = useState(false);
   const [reference, setReference] = useState("");
   const [cashReceived, setCashReceived] = useState("");
   const [phone, setPhone] = useState(patientPhone);
@@ -691,6 +704,19 @@ function PaymentCard({
     if (err) setError(err);
   };
 
+  /** Book a split payment. On success the gate opens and the card leaves. */
+  const takeSplit = async (parts: PaymentPart[]) => {
+    setBusy(true);
+    const err = await payCharges({
+      visitId: visit.id,
+      chargeIds: charges.map((c) => c.id),
+      method: parts[0].method,
+      parts,
+    });
+    setBusy(false);
+    return err;
+  };
+
   // Money confirmed on the patient's phone → release the gate automatically.
   const {
     stk,
@@ -703,7 +729,7 @@ function PaymentCard({
   const requestStk = () =>
     void request({
       phone,
-      accountReference: mrn || "CarePharm",
+      accountReference: mrn || "Afya Point",
       // The server prices these charges itself, so the pushed amount always
       // matches what payCharges will settle.
       visitId: visit.id,
@@ -746,9 +772,11 @@ function PaymentCard({
         <Field label="Payment method">
           <select
             className={inputClass}
-            value={method}
+            value={split ? "split" : method}
             onChange={(e) => {
-              setMethod(e.target.value as PaymentMethod);
+              const value = e.target.value;
+              setSplit(value === "split");
+              if (value !== "split") setMethod(value as PaymentMethod);
               setCashReceived("");
               resetStk();
               setError(null);
@@ -759,9 +787,10 @@ function PaymentCard({
                 {m.label}
               </option>
             ))}
+            <option value="split">Split (e.g. M-Pesa + cash)</option>
           </select>
         </Field>
-        {method === "cash" ? (
+        {split ? null : method === "cash" ? (
           <Field label="Cash received (KSh)">
             <input
               className={inputClass}
@@ -804,7 +833,22 @@ function PaymentCard({
         )}
       </div>
 
-      {method === "cash" && cashReceived.trim() !== "" && (
+      {split && (
+        <SplitPayment
+          total={total}
+          stkEnabled={stkEnabled}
+          defaultPhone={patientPhone}
+          stkBase={{
+            accountReference: mrn || "Afya Point",
+            visitId: visit.id,
+            chargeIds: charges.map((c) => c.id),
+          }}
+          busy={busy}
+          onPay={takeSplit}
+        />
+      )}
+
+      {!split && method === "cash" && cashReceived.trim() !== "" && (
         cashValid ? (
           <div className="mt-3 flex items-center justify-between rounded-lg bg-teal-50 p-3 text-sm text-teal-900">
             <span>Change to return</span>
@@ -820,13 +864,13 @@ function PaymentCard({
         )
       )}
 
-      {shownError && (
+      {!split && shownError && (
         <p className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">
           {shownError}
         </p>
       )}
 
-      {stkFlow && stk && (
+      {!split && stkFlow && stk && (
         <StkBanner
           stk={stk}
           phone={phone}
@@ -850,7 +894,7 @@ function PaymentCard({
         />
       )}
 
-      {stkFlow ? (
+      {split ? null : stkFlow ? (
         <Button
           className="mt-4 w-full"
           disabled={

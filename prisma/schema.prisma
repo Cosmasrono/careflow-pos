@@ -128,7 +128,11 @@ model User {
   name         String
   passwordHash String
   pinHash      String?
-  role         String // admin | receptionist | nurse | doctor | lab | radiology | pharmacist
+  role         String // admin | receptionist | nurse | doctor | lab | radiology | pharmacist | developer
+  // The clinic's one superadmin (an admin who set the system up): it alone
+  // deletes users and manages other admins, and nobody can disable, demote
+  // or delete it. Exactly one user has this; see lib/server/accounts.ts.
+  superAdmin   Boolean?
   active       Boolean  @default(true)
   // The branch this person works at. Null = every branch (admins only; other
   // staff without one are treated as working at the main branch).
@@ -231,11 +235,42 @@ model Patient {
   gender         String
   age            Int
   phone          String
+  // Where appointment confirmations are emailed. Optional.
+  email          String?
   // The User who onboarded this patient. Receptionists only see their own;
   // null (pre-existing records) is visible to everyone.
   registeredById String?  @db.ObjectId
   createdAt      DateTime @default(now())
+  // Lets screens pick up edits (e.g. an email added when booking). Optional
+  // because patients registered before this field existed don't have it.
+  updatedAt      DateTime? @updatedAt
   visits         Visit[]
+}
+
+// A booked future visit: a follow-up the doctor asks for at the end of a
+// consultation, or one reception books over the phone. The patient is
+// emailed when it is booked, moved or cancelled.
+model Appointment {
+  id          String    @id @default(auto()) @map("_id") @db.ObjectId
+  patientId   String    @db.ObjectId
+  doctorId    String?   @db.ObjectId // a doctor User; null = whichever doctor is free
+  branchId    String?   @db.ObjectId
+  visitId     String?   @db.ObjectId // the consultation that asked for it
+  scheduledAt DateTime
+  reason      String
+  notes       String?
+  status      String // booked | attended | missed | cancelled
+  bookedBy    String?
+  bookedById  String?   @db.ObjectId
+  // Outcome of the last email to the patient, so staff can see who wasn't
+  // told and resend.
+  emailedAt   DateTime?
+  emailError  String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([scheduledAt])
+  @@index([branchId])
 }
 
 model Visit {
@@ -445,6 +480,12 @@ model Order {
   // still use free-text `result` below.
   results       LabResult[]
   result        String?
+  // The lab technician's written report to the doctor: their interpretation
+  // of the findings. Required on lab orders; who filed it is stamped from the
+  // session so the doctor knows whom to call about it.
+  report        String?
+  reportedBy    String?
+  reportedById  String?     @db.ObjectId
   meds          Med[]
   // Copied from the visit, so each branch's lab and pharmacy see only their own.
   branchId      String?     @db.ObjectId
@@ -469,8 +510,62 @@ model ClinicSettings {
   // in or work — they see the lock message (maintenance, unpaid subscription…).
   systemLocked    Boolean?
   lockMessage     String?
+  // The monthly software subscription: paid up to this moment. Unset until
+  // first read, when it is started as "due now". See lib/server/subscription.ts.
+  subscriptionPaidUntil DateTime?
+  // KES per month, set by the developer in the console. Unset → the
+  // SUBSCRIPTION_MONTHLY_FEE env value, or 500.
+  subscriptionFee       Float?
+  // Start of the latest billed period: the claim that makes sure each month's
+  // bill is generated once, however many requests notice it is due.
+  billedThrough         DateTime?
   updatedAt       DateTime @updatedAt
   updatedById     String?  @db.ObjectId
+}
+
+// A payment towards the monthly software subscription — an M-Pesa push a
+// clinic admin started, or time the developer added by hand. Kept apart from
+// MpesaTransaction so till payments can never pick up subscription money.
+// The bill for the next month of the subscription, generated WARN_DAYS before
+// the paid-up date (see lib/server/bills.ts). Marked paid by the payment that
+// carries the subscription past its period.
+model SubscriptionBill {
+  id         String    @id @default(auto()) @map("_id") @db.ObjectId
+  periodFrom DateTime // the paid-up date when it was billed
+  periodTo   DateTime // one month later
+  amount     Float // KES: the monthly price when it was billed
+  dueDate    DateTime // = periodFrom: pay by then to avoid the overdue notice
+  status     String    @default("unpaid") // unpaid | paid
+  paymentId  String?   @db.ObjectId
+  paidAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([createdAt])
+}
+
+model SubscriptionPayment {
+  id                String    @id @default(auto()) @map("_id") @db.ObjectId
+  method            String // mpesa | manual
+  // M-Pesa only: our ExternalReference, and PayHero's references in resultDesc.
+  checkoutRequestId String?   @unique
+  phone             String?
+  amount            Float // KES; 0 for time the developer added by hand
+  // How much time this buys: whole months, or days for a manual extension.
+  months            Int       @default(0)
+  days              Int       @default(0)
+  status            String    @default("pending") // pending | success | failed
+  receipt           String?
+  resultDesc        String?
+  // Set once the time has been added to subscriptionPaidUntil — the guard
+  // that makes the callback and the poll safe to both see the success.
+  applied           Boolean   @default(false)
+  paidUntil         DateTime? // subscriptionPaidUntil after this was applied
+  byId              String?   @db.ObjectId
+  byName            String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([createdAt])
 }
 
 // A billable service the clinic offers — lab tests, imaging and procedures all

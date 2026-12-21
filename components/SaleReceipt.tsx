@@ -5,7 +5,7 @@
 
 import { PrinterIcon } from "lucide-react";
 import { Button, Card } from "@/components/ui";
-import type { Medicine, PaymentMethod } from "@/lib/types";
+import type { Medicine, PaymentMethod, PaymentPart } from "@/lib/types";
 
 export const METHODS: { key: PaymentMethod; label: string }[] = [
   { key: "cash", label: "Cash" },
@@ -27,6 +27,8 @@ export interface Receipt {
   total: number;
   method: PaymentMethod;
   reference: string;
+  /** Set on a split payment: what each method paid. */
+  parts?: PaymentPart[];
   cashReceived?: number;
   change?: number;
   at: Date;
@@ -40,15 +42,20 @@ export function ReceiptCard({
   receipt: Receipt;
   onDismiss: () => void;
 }) {
-  const methodLabel =
-    METHODS.find((m) => m.key === receipt.method)?.label ?? receipt.method;
+  const labelOf = (method: PaymentMethod) =>
+    METHODS.find((m) => m.key === method)?.label ?? method;
+  const methodLabel = receipt.parts?.length
+    ? `Split: ${receipt.parts
+        .map((p) => `${labelOf(p.method)} ${money(p.amount)}${p.reference ? ` (${p.reference})` : ""}`)
+        .join(" + ")}`
+    : labelOf(receipt.method);
   return (
     <div id="payment-receipt">
       <Card className="mb-6 border-teal-300 bg-teal-50/50">
         <div className="flex items-start justify-between">
           <div>
             <p className="hidden text-center text-lg font-bold text-zinc-900 print:block">
-              CarePharm Clinic
+              Afya Point Medical Centre
             </p>
             <h2 className="text-sm font-semibold text-teal-900 print:mt-2 print:text-zinc-900">
               {receipt.walkIn ? "Payment received — walk-in sale" : "Payment received — visit closed"}
@@ -57,7 +64,7 @@ export function ReceiptCard({
               {receipt.patient}
               {receipt.mrn ? ` (${receipt.mrn})` : ""} ·{" "}
               {receipt.at.toLocaleTimeString()} · {methodLabel}
-              {receipt.reference ? ` · ${receipt.reference}` : ""}
+              {!receipt.parts?.length && receipt.reference ? ` · ${receipt.reference}` : ""}
             </p>
           </div>
           <div className="flex gap-2 print:hidden">
@@ -83,7 +90,7 @@ export function ReceiptCard({
             <span>Total paid</span>
             <span>{money(receipt.total)}</span>
           </li>
-          {receipt.method === "cash" && receipt.cashReceived !== undefined && (
+          {receipt.cashReceived !== undefined && (
             <>
               <li className="flex justify-between text-sm">
                 <span>Cash received</span>

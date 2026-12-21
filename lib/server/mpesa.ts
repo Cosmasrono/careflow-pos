@@ -1,19 +1,40 @@
-
 const PAYHERO_BASE = "https://backend.payhero.co.ke";
 
-function basicAuth(): string {
-  const token = process.env.PAYHERO_AUTH_TOKEN?.trim();
+/** Which PayHero account a push is paid into. "clinic" is the clinic's own
+ *  till (PAYHERO_*). "subscription" is the software provider's account for
+ *  the monthly fee: SUBSCRIPTION_PAYHERO_CHANNEL_ID decides where the money
+ *  lands; unset, it falls back to the clinic's PAYHERO_CHANNEL_ID, and its API
+ *  login likewise falls back to the clinic's PAYHERO_* login. */
+export type PayHeroAccount = "clinic" | "subscription";
+
+function env(name: string): string {
+  return process.env[name]?.trim() ?? "";
+}
+
+function basicAuth(account: PayHeroAccount = "clinic"): string {
+  // The subscription account uses its own login if any part of one is set,
+  // otherwise the clinic's — never a mix of the two.
+  const hasOwn =
+    account === "subscription" &&
+    Boolean(env("SUBSCRIPTION_PAYHERO_AUTH_TOKEN") || env("SUBSCRIPTION_PAYHERO_API_USERNAME"));
+  const prefix = hasOwn ? "SUBSCRIPTION_PAYHERO_" : "PAYHERO_";
+
+  const token = env(`${prefix}AUTH_TOKEN`);
   if (token) return token.startsWith("Basic ") ? token : `Basic ${token}`;
 
-  const username = process.env.PAYHERO_API_USERNAME?.trim() ?? "";
-  const password = process.env.PAYHERO_API_PASSWORD?.trim() ?? "";
+  const username = env(`${prefix}API_USERNAME`);
+  const password = env(`${prefix}API_PASSWORD`);
   if (!username || !password) return "";
 
   return `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
 }
 
-function channelId(): number | null {
-  const value = Number(process.env.PAYHERO_CHANNEL_ID);
+function channelId(account: PayHeroAccount = "clinic"): number | null {
+  // Subscription payments use their own channel when one is set, otherwise the
+  // clinic's channel (the provider chose to collect through the same till).
+  const raw =
+    (account === "subscription" && env("SUBSCRIPTION_PAYHERO_CHANNEL_ID")) || env("PAYHERO_CHANNEL_ID");
+  const value = Number(raw);
   return Number.isFinite(value) && value > 0 ? Math.round(value) : null;
 }
 
@@ -21,8 +42,8 @@ function callbackUrl(): string | undefined {
   return process.env.PAYHERO_CALLBACK_URL?.trim() || undefined;
 }
 
-export function mpesaConfigured(): boolean {
-  return Boolean(basicAuth() && channelId());
+export function mpesaConfigured(account: PayHeroAccount = "clinic"): boolean {
+  return Boolean(basicAuth(account) && channelId(account));
 }
 
 /** "0712 345678" | "+254712345678" | "254712345678" -> "254712345678". */
@@ -42,9 +63,9 @@ function toLocalPhone(phone: string): string {
   return phone.startsWith("254") ? `0${phone.slice(3)}` : phone;
 }
 
-function payHeroHeaders() {
+function payHeroHeaders(account: PayHeroAccount) {
   return {
-    Authorization: basicAuth(),
+    Authorization: basicAuth(account),
     "Content-Type": "application/json",
   };
 }
@@ -63,9 +84,11 @@ export async function stkPush(input: {
   amount: number; // whole shillings, >= 1
   accountReference: string; // e.g. the patient's MRN
   description: string;
+  account?: PayHeroAccount;
 }): Promise<StkPushResult> {
-  const channel = channelId();
-  if (!basicAuth() || !channel) {
+  const account = input.account ?? "clinic";
+  const channel = channelId(account);
+  if (!basicAuth(account) || !channel) {
     return { ok: false, error: "PayHero is not configured." };
   }
 
@@ -76,14 +99,14 @@ export async function stkPush(input: {
 
   const res = await fetch(`${PAYHERO_BASE}/api/v2/payments`, {
     method: "POST",
-    headers: payHeroHeaders(),
+    headers: payHeroHeaders(account),
     body: JSON.stringify({
       amount: Math.max(1, Math.round(input.amount)),
       phone_number: toLocalPhone(input.phone),
       channel_id: channel,
       provider: "m-pesa",
       external_reference: externalReference,
-      customer_name: input.accountReference || "CarePharm",
+      customer_name: input.accountReference || "Afya Point Medical Centre",
       callback_url: callbackUrl(),
     }),
     cache: "no-store",
@@ -132,14 +155,14 @@ function statusReference(storedReference: string): string {
 
 /** Poll PayHero for the outcome of an STK push. */
  /** Poll PayHero for the outcome of an STK push. */
-export async function stkQuery(reference: string): Promise<StkStatus> {
+export async function stkQuery(reference: string, account: PayHeroAccount = "clinic"): Promise<StkStatus> {
   const ref = statusReference(reference);
   const url = new URL(`${PAYHERO_BASE}/api/v2/transaction-status`);
   url.searchParams.set("reference", ref);
 
   const res = await fetch(url, {
     method: "GET",
-    headers: { Authorization: basicAuth() },
+    headers: { Authorization: basicAuth(account) },
     cache: "no-store",
   });
   const body = (await res.json().catch(() => ({}))) as {

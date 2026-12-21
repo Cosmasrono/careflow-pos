@@ -30,6 +30,7 @@ export type Permission =
   | "clinic.medicine.manage"
   | "clinic.catalog.manage"
   | "clinic.payments.take"
+  | "clinic.appointments.manage"
   | "clinic.finance.manage";
 
 export interface SessionUser {
@@ -77,12 +78,18 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     "clinic.medicine.manage",
     "clinic.catalog.manage",
     "clinic.payments.take",
+    "clinic.appointments.manage",
     "clinic.finance.manage",
   ],
   // Reception is the cashier for the consultation and service pay-gates.
-  receptionist: ["clinic.reception.manage", "clinic.payments.take"],
+  receptionist: [
+    "clinic.reception.manage",
+    "clinic.payments.take",
+    "clinic.appointments.manage",
+  ],
   nurse: ["clinic.reception.manage"],
-  doctor: ["clinic.doctor.manage"],
+  // Doctors book their own patients' follow-ups.
+  doctor: ["clinic.doctor.manage", "clinic.appointments.manage"],
   lab: ["clinic.services.manage"],
   radiology: ["clinic.services.manage"],
   pharmacist: [
@@ -201,6 +208,20 @@ export const NAV: NavItem[] = [
     roles: ["doctor", "admin"],
   },
   {
+    // Booked visits and follow-ups; each booking emails the patient.
+    href: "/appointments",
+    label: "Appointments",
+    icon: "📅",
+    roles: ["receptionist", "doctor", "admin"],
+  },
+  {
+    // Which doctors are free, with a patient, or away — and their bookings.
+    href: "/doctors",
+    label: "Doctor availability",
+    icon: "🩺",
+    roles: ["receptionist", "admin"],
+  },
+  {
     // Every staff member files leave / short-excuse requests here; admins
     // also see the approval queue on the same page.
     href: "/activity",
@@ -258,6 +279,15 @@ export const NAV: NavItem[] = [
   },
   { href: "/admin/users", label: "Users", icon: "⚙️", roles: ["admin"] },
   {
+    // Everyone's own account page, opened from the account box rather than a
+    // section (it is in no SECTION_DEFS). Admins also see the subscription
+    // payments and their receipts there.
+    href: "/profile",
+    label: "My profile",
+    icon: "👤",
+    roles: ROLES,
+  },
+  {
     // Clinic-wide billing mode (pay-per-stage vs pay-at-end) + consultation fee.
     href: "/admin/settings",
     label: "Settings",
@@ -310,6 +340,12 @@ const SECTION_DEFS: {
     label: "Patients",
     icon: "👥",
     hrefs: ["/flow", "/patients"],
+  },
+  {
+    key: "schedule",
+    label: "Schedule",
+    icon: "📅",
+    hrefs: ["/appointments", "/doctors"],
   },
   {
     key: "money",

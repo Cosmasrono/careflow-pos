@@ -1,24 +1,26 @@
 // Admin-only user management. Middleware already restricts /api/users to the
 // admin role; we re-check here as defense in depth.
+//
+// The clinic has one superadmin (lib/server/accounts.ts). Admins manage the
+// clinic staff; only the superadmin creates or manages other admins and
+// deletes accounts; nobody can disable, demote or delete the superadmin, and
+// only the superadmin changes its own password and email. The developer's
+// account is not a clinic user and never appears here.
 import { NextResponse } from "next/server";
 import * as repo from "@/lib/server/clinic-repo";
 import { getSession } from "@/lib/auth/session";
 import { canView, hasPermission } from "@/lib/auth/roles";
 import { mailConfigured, sendCredentialsEmail } from "@/lib/server/mail";
+import { isSuperAdmin, superAdminId } from "@/lib/server/accounts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-const SUPER_ADMIN_EMAIL = "ccosmas001@gmail.com";
-
 async function ensureCanManageUsers() {
   const session = await getSession();
   return session && hasPermission(session.role, "users.manage") ? session : null;
 }
 
-async function isSuperAdminSession(userId: string): Promise<boolean> {
-  const user = await repo.getUserById(userId);
-  return user?.email?.toLowerCase() === SUPER_ADMIN_EMAIL;
-}
+const forbidden = (error: string) => NextResponse.json({ error }, { status: 403 });
 
 export async function GET() {
   // Admins manage users; the developer may look (its writes are refused).
@@ -26,14 +28,17 @@ export async function GET() {
   if (!session || !canView(session.role, "users.manage")) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
-  return NextResponse.json({ users: await repo.listUsers() });
+  const users = await repo.listUsers();
+  return NextResponse.json({ users, me: { id: session.id, superAdmin: await isSuperAdmin(session.id) } });
 }
 
 export async function POST(req: Request) {
-  if (!(await ensureCanManageUsers())) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
+  const session = await ensureCanManageUsers();
+  if (!session) return forbidden("Forbidden");
   const body = await req.json();
+  if (body?.role === "admin" && !(await isSuperAdmin(session.id))) {
+    return forbidden("Only the superadmin can create admin accounts.");
+  }
   const result = await repo.createUser(body);
   if ("error" in result) {
     return NextResponse.json(result, { status: 400 });
@@ -79,11 +84,29 @@ export async function POST(req: Request) {
 }
 
 export async function PATCH(req: Request) {
-  if (!(await ensureCanManageUsers())) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  const session = await ensureCanManageUsers();
+  if (!session) return forbidden("Forbidden");
+  const body = (await req.json()) as {
+    id?: string;
+    role?: string;
+    active?: boolean;
+    password?: string;
+    email?: string;
+    branchId?: string;
+  };
+  const target = body.id ? await repo.getUserById(body.id) : null;
+  if (!target) return NextResponse.json({ error: "User not found." }, { status: 404 });
+
+  const actorIsSuper = await isSuperAdmin(session.id);
+  if (target.superAdmin) {
+    if (body.role !== undefined && body.role !== "admin") return forbidden("The superadmin can't be given another role.");
+    if (body.active === false) return forbidden("The superadmin can't be disabled.");
+    if (target.id !== session.id) return forbidden("Only the superadmin can change the superadmin's account.");
+  } else if (target.role === "admin" || body.role === "admin") {
+    if (!actorIsSuper) return forbidden("Only the superadmin can manage admin accounts.");
   }
-  const body = await req.json();
-  const result = await repo.updateUser(body);
+
+  const result = await repo.updateUser({ ...body, id: target.id } as Parameters<typeof repo.updateUser>[0]);
   if ("error" in result) {
     return NextResponse.json(result, { status: 400 });
   }
@@ -92,26 +115,11 @@ export async function PATCH(req: Request) {
 
 export async function DELETE(req: Request) {
   const session = await ensureCanManageUsers();
-  if (!session) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
+  if (!session) return forbidden("Forbidden");
+  if (!(await isSuperAdmin(session.id))) return forbidden("Only the superadmin can delete users.");
 
-  if (!(await isSuperAdminSession(session.id))) {
-    return NextResponse.json(
-      { error: "Only super admin can delete users." },
-      { status: 403 },
-    );
-  }
-
-  const { id } = await req.json();
-  const user = await repo.getUserById(id);
-
-  if (user?.email?.toLowerCase() === SUPER_ADMIN_EMAIL) {
-    return NextResponse.json(
-      { error: "This user cannot be deleted." },
-      { status: 403 }
-    );
-  }
+  const { id } = (await req.json()) as { id?: string };
+  if (!id || id === (await superAdminId())) return forbidden("The superadmin can't be deleted.");
 
   const result = await repo.deleteUser(id);
   if ("error" in result) {

@@ -8,6 +8,7 @@ import type {
   Medicine,
   Order,
   PaymentMethod,
+  PaymentPart,
   Visit,
 } from "@/lib/types";
 import {
@@ -30,6 +31,7 @@ import {
   visitsByStatus,
 } from "@/lib/selectors";
 import { StkBanner, useStkEnabled, useStkPush } from "@/components/MpesaPrompt";
+import { SplitPayment, type SplitCash } from "@/components/SplitPayment";
 import {
   METHODS,
   ReceiptCard,
@@ -129,6 +131,8 @@ function PosCard({
     return initial;
   }); // medicineId → qty
   const [method, setMethod] = useState<PaymentMethod>("cash");
+  // Part M-Pesa / card, rest cash — handled by the SplitPayment panel.
+  const [split, setSplit] = useState(false);
   const [reference, setReference] = useState("");
   const [cashReceived, setCashReceived] = useState("");
   const [phone, setPhone] = useState("");
@@ -237,6 +241,46 @@ function PosCard({
     });
   };
 
+  /** Split bill: book every part, close the visit, print the receipt. */
+  const checkoutSplit = async (
+    parts: PaymentPart[],
+    cash: SplitCash | undefined,
+    shownMpesaRef?: string,
+  ) => {
+    setBusy(true);
+    const err = await checkoutVisit(
+      visit.id,
+      parts[0].method,
+      "",
+      cartLines.map((l) => ({ medicineId: l.med.id, quantity: l.qty })),
+      parts,
+    );
+    setBusy(false);
+    if (err) return err;
+    onPaid({
+      patient: patientLabel,
+      mrn,
+      items: [
+        ...owed.map((c) => ({ name: c.description, quantity: 1, unitPrice: c.amount })),
+        ...cartLines.map((l) => ({
+          name: medicineLabel(l.med),
+          quantity: l.qty,
+          unitPrice: l.med.unitPrice,
+        })),
+      ],
+      total,
+      method: parts[0].method,
+      reference: "",
+      parts: parts.map((p) =>
+        p.method === "mpesa" && shownMpesaRef ? { ...p, reference: shownMpesaRef } : p,
+      ),
+      cashReceived: cash?.received,
+      change: cash?.change,
+      at: new Date(),
+    });
+    return null;
+  };
+
   /** Close a visit with nothing to dispense and nothing left to pay. The
    *  server refuses if anything is still outstanding, so no bill can be
    *  walked out of here. */
@@ -262,7 +306,7 @@ function PosCard({
   const requestStk = () =>
     void request({
       phone,
-      accountReference: mrn || "CarePharm",
+      accountReference: mrn || "Afya Point",
       // The server re-prices the cart and adds whatever the visit still owes,
       // so the pushed amount always matches what checkout expects.
       visitId: visit.id,
@@ -487,9 +531,11 @@ function PosCard({
             <Field label="Payment method">
               <select
                 className={inputClass}
-                value={method}
+                value={split ? "split" : method}
                 onChange={(e) => {
-                  setMethod(e.target.value as PaymentMethod);
+                  const value = e.target.value;
+                  setSplit(value === "split");
+                  if (value !== "split") setMethod(value as PaymentMethod);
                   setCashReceived("");
                   resetStk();
                   setError(null);
@@ -500,9 +546,10 @@ function PosCard({
                     {m.label}
                   </option>
                 ))}
+                <option value="split">Split (e.g. M-Pesa + cash)</option>
               </select>
             </Field>
-            {method === "cash" ? (
+            {split ? null : method === "cash" ? (
               <Field label="Cash received (KSh)">
                 <input
                   className={inputClass}
@@ -545,7 +592,28 @@ function PosCard({
             )}
           </div>
 
-          {method === "cash" && cashReceived.trim() !== "" && (
+          {split && !nothingToCollect && (
+            <SplitPayment
+              total={total}
+              stkEnabled={stkEnabled}
+              stkBase={{
+                accountReference: mrn || "Afya Point",
+                visitId: visit.id,
+                items: cartLines.map((l) => ({ medicineId: l.med.id, quantity: l.qty })),
+              }}
+              busy={busy}
+              blocked={
+                !hasSomethingToSettle
+                  ? "Add the prescribed medicines to the cart"
+                  : !inStock
+                    ? "Not enough stock for the cart"
+                    : null
+              }
+              onPay={checkoutSplit}
+            />
+          )}
+
+          {!split && method === "cash" && cashReceived.trim() !== "" && (
             cashValid ? (
               <div className="mt-3 flex items-center justify-between rounded-lg bg-teal-50 p-3 text-sm text-teal-900">
                 <span>Change to return</span>
@@ -561,13 +629,13 @@ function PosCard({
             )
           )}
 
-          {shownError && (
+          {(!split || nothingToCollect) && shownError && (
             <p className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">
               {shownError}
             </p>
           )}
 
-          {stkFlow && stk && (
+          {!split && stkFlow && stk && (
             <StkBanner
               stk={stk}
               phone={phone}
@@ -602,7 +670,7 @@ function PosCard({
             >
               {busy ? "Closing…" : "Close visit — nothing to collect"}
             </Button>
-          ) : stkFlow ? (
+          ) : split ? null : stkFlow ? (
             <Button
               className="mt-4 w-full"
               disabled={

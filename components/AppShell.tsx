@@ -15,7 +15,7 @@ import { RouteLoadingOverlay } from "./PageLoadGate";
 import { AiAssistant } from "./AiAssistant";
 import { BrandLogo } from "./BrandLogo";
 import { BranchSwitcher } from "./BranchSwitcher";
-import { MenuIcon, XIcon, LayoutDashboard, Store, Sparkles, Hospital, Users, Wallet, Settings, CalendarDays, Stethoscope, FlaskConical, Pill, Package, ArrowLeftRight, Building2, ChartNoAxesCombined, ClipboardList, UserPlus, ShieldCheck, ScrollText, ReceiptText, type LucideIcon } from "lucide-react";
+import { MenuIcon, XIcon, LayoutDashboard, Store, Sparkles, Hospital, Users, Wallet, Settings, CalendarDays, Stethoscope, FlaskConical, Pill, Package, ArrowLeftRight, Building2, ChartNoAxesCombined, ClipboardList, UserPlus, ShieldCheck, ScrollText, ReceiptText, UserRound, type LucideIcon } from "lucide-react";
 
 const NAV_ICONS: Record<string, LucideIcon> = {
   developer: ShieldCheck, "/developer": ShieldCheck,
@@ -123,7 +123,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <BrandMark />
           <div>
             <p className="font-display text-base font-semibold leading-tight text-white">
-              CarePharm
+              Afya Point Medical Centre
             </p>
             <p className="text-xs text-teal-300/80">Clinic Management</p>
           </div>
@@ -169,7 +169,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <header className="flex items-center justify-between bg-teal-950 px-4 py-2.5 text-white md:hidden print:!hidden">
           <div className="flex items-center gap-2">
             <BrandMark size="sm" />
-            <span className="font-display font-semibold">CarePharm</span>
+            <span className="font-display font-semibold">Afya Point Medical Centre</span>
           </div>
           <button
             type="button"
@@ -252,10 +252,18 @@ export function AppShell({ children }: { children: ReactNode }) {
               })}
             </nav>
 
+            <Link
+              href="/profile"
+              onClick={(e) => navigate(e, "/profile")}
+              className="mt-4 flex min-h-11 items-center gap-3 rounded-xl border border-white/15 px-4 text-sm font-medium text-teal-100 hover:bg-white/10"
+            >
+              <UserRound aria-hidden="true" className="size-[18px]" />
+              My profile
+            </Link>
             <button
               type="button"
               onClick={logout}
-              className="mt-4 min-h-11 rounded-xl border border-white/15 px-4 text-left text-sm font-medium text-teal-100 hover:bg-white/10"
+              className="mt-2 min-h-11 rounded-xl border border-white/15 px-4 text-left text-sm font-medium text-teal-100 hover:bg-white/10"
             >
               Sign out
             </button>
@@ -374,6 +382,13 @@ function UserBox({
     <div className="mt-2 rounded-xl bg-white/5 p-3 ring-1 ring-inset ring-white/10">
       <p className="px-1 text-sm font-medium text-white">{name}</p>
       <p className="px-1 text-xs text-teal-300/80">{roleLabel}</p>
+      <Link
+        href="/profile"
+        className="mt-2 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm font-medium text-teal-200/75 transition-colors hover:bg-white/5 hover:text-white"
+      >
+        <UserRound aria-hidden="true" className="size-4" />
+        My profile
+      </Link>
       <button
         onClick={() => {
           setOpenPin((v) => !v);

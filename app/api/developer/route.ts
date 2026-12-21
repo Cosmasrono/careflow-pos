@@ -1,7 +1,9 @@
 // The developer console (the software vendor's support account).
 //   GET  /api/developer → the whole system at a glance
 //   POST /api/developer → { action, ... } — on/off switches only:
-//        the whole system, a branch, a branch's staff, or one account.
+//        the whole system, a branch, a branch's staff, or one account —
+//        plus the subscription: setting its monthly price, and adding time
+//        by hand (cash, a free month, grace).
 // Nothing here edits clinic data: no sales, stock, prices, patients or
 // settings — the proxy refuses every other write from this account.
 
@@ -13,7 +15,11 @@ import { computeBranchOverview } from "@/lib/server/branch-stats";
 import { updateBranch } from "@/lib/server/branches";
 import { mpesaConfigured } from "@/lib/server/mpesa";
 import { mailConfigured } from "@/lib/server/mail";
-import { lockMessageFor, setSystemLock, systemLock } from "@/lib/server/developer";
+import { lockMessageFor, setSubscriptionFee, setSystemLock, systemLock } from "@/lib/server/developer";
+import { addManualTime, recentPayments } from "@/lib/server/subscription";
+import { ensureCurrentBill } from "@/lib/server/bills";
+import { CLINIC_USERS } from "@/lib/server/accounts";
+import { GRACE_DAYS, WARN_DAYS } from "@/lib/server/subscription-rules";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -35,17 +41,20 @@ export async function GET() {
 
   const now = Date.now();
   const startOfToday = new Date(new Date().setHours(0, 0, 0, 0)).getTime();
+  await ensureCurrentBill(true).catch((err) => console.error("bill generation failed", err));
 
-  const [overview, today, users, patients, lock] = await Promise.all([
+  const [overview, today, users, patients, lock, payments] = await Promise.all([
     // Last 30 days per branch (with the 30 days before, for the change).
     computeBranchOverview(now - 30 * DAY_MS, now),
     computeBranchOverview(startOfToday, now),
     prisma.user.findMany({
+      where: CLINIC_USERS,
       orderBy: { createdAt: "asc" },
       select: { id: true, name: true, username: true, email: true, role: true, active: true, branchId: true },
     }),
     prisma.patient.count({ where: { mrn: { startsWith: "P-" } } }),
     systemLock(),
+    recentPayments(),
   ]);
 
   const byRole: Record<string, number> = {};
@@ -57,8 +66,16 @@ export async function GET() {
   return NextResponse.json({
     system: {
       locked: lock.locked,
+      reason: lock.reason,
       message: lock.locked ? lockMessageFor(lock) : null,
       rawMessage: lock.message,
+    },
+    subscription: {
+      ...lock.subscription,
+      warnDays: WARN_DAYS,
+      graceDays: GRACE_DAYS,
+      payConfigured: mpesaConfigured("subscription"),
+      payments,
     },
     integrations: {
       database: true, // this response came from it
@@ -103,7 +120,9 @@ type Action =
   | { action: "setSystemLock"; locked: boolean; message?: string }
   | { action: "setBranchActive"; branchId: string; active: boolean }
   | { action: "setBranchStaffActive"; branchId: string; active: boolean }
-  | { action: "setUserActive"; userId: string; active: boolean };
+  | { action: "setUserActive"; userId: string; active: boolean }
+  | { action: "addSubscriptionTime"; months?: number; days?: number; note?: string }
+  | { action: "setSubscriptionFee"; fee: number };
 
 export async function POST(req: Request) {
   const denied = await developerOnly();
@@ -131,9 +150,21 @@ export async function POST(req: Request) {
 
     case "setUserActive": {
       const u = await prisma.user.findUnique({ where: { id: body.userId } });
-      if (!u) return NextResponse.json({ error: "User not found." }, { status: 404 });
+      if (!u || u.role === "developer") return NextResponse.json({ error: "User not found." }, { status: 404 });
       await prisma.user.update({ where: { id: u.id }, data: { active: body.active === true } });
       return NextResponse.json({ ok: true });
+    }
+
+    case "setSubscriptionFee": {
+      const r = await setSubscriptionFee(body.fee);
+      if ("error" in r) return NextResponse.json(r, { status: 400 });
+      return NextResponse.json({ ok: true, fee: r.fee });
+    }
+
+    case "addSubscriptionTime": {
+      const r = await addManualTime({ months: body.months ?? 0, days: body.days ?? 0, note: body.note });
+      if ("error" in r) return NextResponse.json(r, { status: 400 });
+      return NextResponse.json({ ok: true, paidUntil: r.paidUntil });
     }
 
     default:

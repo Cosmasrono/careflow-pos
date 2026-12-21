@@ -8,9 +8,10 @@ import {
   sellWalkIn,
   useClinic,
 } from "@/lib/store";
-import type { ID, Medicine, PaymentMethod, Shift } from "@/lib/types";
+import type { ID, Medicine, PaymentMethod, PaymentPart, Shift } from "@/lib/types";
 import { Button, Card, Field, PageHeader, cn, inputClass } from "@/components/ui";
 import { StkBanner, useStkEnabled, useStkPush } from "@/components/MpesaPrompt";
+import { SplitPayment, type SplitCash } from "@/components/SplitPayment";
 import {
   METHODS,
   ReceiptCard,
@@ -504,6 +505,8 @@ function PaymentModal({
 }) {
   const stkEnabled = useStkEnabled();
   const [method, setMethod] = useState<PaymentMethod>("cash");
+  // Part M-Pesa / card, rest cash — handled by the SplitPayment panel.
+  const [split, setSplit] = useState(false);
   const [cashReceived, setCashReceived] = useState("");
   const [phone, setPhone] = useState(customerPhone);
   const [reference, setReference] = useState("");
@@ -548,6 +551,41 @@ function PaymentModal({
     });
   };
 
+  /** Split bill: book every part and print the receipt. */
+  const sellSplit = async (
+    parts: PaymentPart[],
+    cash: SplitCash | undefined,
+    shownMpesaRef?: string,
+  ) => {
+    setBusy(true);
+    const err = await sellWalkIn({
+      method: parts[0].method,
+      parts,
+      items,
+      customerName,
+      customerPhone: customerPhone,
+      ...prescription,
+    });
+    setBusy(false);
+    if (err) return err;
+    onPaid({
+      walkIn: true,
+      patient: customerName.trim() || "Walk-in customer",
+      mrn: "",
+      items: receiptItems,
+      total,
+      method: parts[0].method,
+      reference: "",
+      parts: parts.map((p) =>
+        p.method === "mpesa" && shownMpesaRef ? { ...p, reference: shownMpesaRef } : p,
+      ),
+      cashReceived: cash?.received,
+      change: cash?.change,
+      at: new Date(),
+    });
+    return null;
+  };
+
   const {
     stk,
     busy: stkBusy,
@@ -560,20 +598,21 @@ function PaymentModal({
 
   return (
     <Modal title={`Take payment — ${money(total)}`} onClose={onClose}>
-      <div className="mb-4 grid grid-cols-3 gap-2">
+      <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
         {METHODS.map((m) => (
           <button
             key={m.key}
-            aria-pressed={method === m.key}
+            aria-pressed={!split && method === m.key}
             onClick={() => {
               setMethod(m.key);
+              setSplit(false);
               setCashReceived("");
               setError(null);
               resetStk();
             }}
             className={cn(
               "min-h-11 rounded-xl border py-2 text-sm font-medium",
-              method === m.key
+              !split && method === m.key
                 ? "border-teal-600 bg-teal-50 text-teal-700"
                 : "border-zinc-200 hover:bg-zinc-50",
             )}
@@ -581,7 +620,35 @@ function PaymentModal({
             {m.label}
           </button>
         ))}
+        <button
+          aria-pressed={split}
+          onClick={() => {
+            setSplit(true);
+            setError(null);
+            resetStk();
+          }}
+          className={cn(
+            "min-h-11 rounded-xl border py-2 text-sm font-medium",
+            split
+              ? "border-teal-600 bg-teal-50 text-teal-700"
+              : "border-zinc-200 hover:bg-zinc-50",
+          )}
+        >
+          Split
+        </button>
       </div>
+
+      {split ? (
+        <SplitPayment
+          total={total}
+          stkEnabled={stkEnabled}
+          defaultPhone={customerPhone}
+          stkBase={{ accountReference: "Afya Point", items, walkIn: prescription ?? {} }}
+          busy={busy}
+          onPay={sellSplit}
+        />
+      ) : (
+      <>
 
       {method === "cash" && (
         <div className="space-y-3">
@@ -665,7 +732,7 @@ function PaymentModal({
           onClick={() =>
             void request({
               phone,
-              accountReference: "CarePharm",
+              accountReference: "Afya Point",
               items,
               walkIn: prescription ?? {},
             })
@@ -695,6 +762,8 @@ function PaymentModal({
                     ? `Complete sale · return ${money(change)}`
                     : "Complete sale"}
         </Button>
+      )}
+      </>
       )}
     </Modal>
   );

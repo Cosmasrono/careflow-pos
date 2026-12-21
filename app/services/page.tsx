@@ -94,24 +94,54 @@ function ResultCard({
   // Panel entry keyed by parameter name; free-text for everything else.
   const [values, setValues] = useState<Record<string, string>>({});
   const [freeText, setFreeText] = useState("");
+  // Lab orders: the technician's written report to the doctor.
+  const [report, setReport] = useState("");
   const [busy, setBusy] = useState(false);
   const [reviewing, setReviewing] = useState(false);
 
   const status = order.status;
   const locked = status === "requested";
+  const isLab = order.type === "lab";
   const panel = parameters.length > 0;
   const completedFields = panel
     ? parameters.filter((p) => values[p.name]?.trim()).length
     : freeText.trim()
       ? 1
       : 0;
-  const filled = panel
+  const findingsFilled = panel
     ? parameters.every((p) => values[p.name]?.trim())
-    : freeText.trim() !== "";
+    : isLab || freeText.trim() !== "";
+  const filled = findingsFilled && (!isLab || report.trim() !== "");
+
+  /** Which side of the normal range a value falls, if it is numeric. */
+  const flagOf = (p: LabParameter): "low" | "high" | null => {
+    const raw = values[p.name]?.trim() ?? "";
+    const n = Number(raw);
+    if (raw === "" || !Number.isFinite(n)) return null;
+    if (p.refLow != null && n < p.refLow) return "low";
+    if (p.refHigh != null && n > p.refHigh) return "high";
+    return null;
+  };
+
+  // A starting point for the report: every out-of-range value, which the
+  // technician then edits into their own words.
+  const draftReport = () => {
+    const abnormal = parameters
+      .map((p) => ({ p, flag: flagOf(p) }))
+      .filter((x) => x.flag)
+      .map(
+        ({ p, flag }) =>
+          `- ${p.name}: ${values[p.name]?.trim()} ${p.unit} (${flag}; normal ${p.refLow ?? "—"}–${p.refHigh ?? "—"})`,
+      );
+    const draft = abnormal.length
+      ? `Abnormal findings:\n${abnormal.join("\n")}\n\nComment: `
+      : "All measured values are within normal limits.\n\nComment: ";
+    setReport((r) => (r.trim() ? `${r.trimEnd()}\n\n${draft}` : draft));
+  };
 
   const file = async () => {
     setBusy(true);
-    await completeServiceOrder(
+    const error = await completeServiceOrder(
       order.id,
       panel
         ? {
@@ -119,12 +149,16 @@ function ResultCard({
               parameter: p.name,
               value: values[p.name]?.trim() ?? "",
             })),
-            // A panel can still carry an overall comment.
-            result: freeText.trim() || undefined,
+            // A non-lab panel can still carry an overall comment.
+            result: isLab ? undefined : freeText.trim() || undefined,
+            report: isLab ? report.trim() : undefined,
           }
-        : { result: freeText },
+        : isLab
+          ? { report: report.trim() }
+          : { result: freeText },
     );
     setBusy(false);
+    if (error) setReviewing(false);
   };
 
   return (
@@ -215,15 +249,17 @@ function ResultCard({
             <option value="Normal" />
             <option value="Abnormal" />
           </datalist>
-          <textarea
-            className={`${inputClass} h-14 w-full py-2`}
-            placeholder="Comment (optional)…"
-            value={freeText}
-            disabled={locked}
-            onChange={(e) => setFreeText(e.target.value)}
-          />
+          {!isLab && (
+            <textarea
+              className={`${inputClass} h-14 w-full py-2`}
+              placeholder="Comment (optional)…"
+              value={freeText}
+              disabled={locked}
+              onChange={(e) => setFreeText(e.target.value)}
+            />
+          )}
         </div>
-      ) : (
+      ) : isLab ? null : (
         <textarea
           className={`${inputClass} mt-3 h-20 w-full py-2`}
           placeholder="Enter result / findings…"
@@ -233,24 +269,91 @@ function ResultCard({
         />
       ))}
 
+      {!locked && !reviewing && isLab && (
+        <div className="mt-3">
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <label
+              htmlFor={`report-${order.id}`}
+              className="text-xs font-semibold uppercase tracking-wide text-teal-700"
+            >
+              {panel ? "Step 3" : "Step 2"} · Report to doctor
+            </label>
+            {panel && (
+              <button
+                type="button"
+                className="text-xs font-medium text-teal-700 hover:underline disabled:text-zinc-400 disabled:no-underline"
+                disabled={!findingsFilled}
+                onClick={draftReport}
+              >
+                Draft from findings
+              </button>
+            )}
+          </div>
+          <textarea
+            id={`report-${order.id}`}
+            className={`${inputClass} h-28 w-full py-2`}
+            placeholder={
+              panel
+                ? "Summarise the findings for the doctor: what is abnormal, what it suggests, sample quality, any repeat advised…"
+                : "Write your findings and interpretation for the doctor…"
+            }
+            value={report}
+            onChange={(e) => setReport(e.target.value)}
+          />
+        </div>
+      )}
+
       {!locked && !reviewing && <Button
         className="mt-3 w-full"
         disabled={!filled}
         onClick={() => setReviewing(true)}
       >
-        {filled ? "Review findings" : panel ? "Complete every result" : "Enter findings"}
+        {filled
+          ? isLab ? "Review report" : "Review findings"
+          : !findingsFilled
+            ? panel ? "Complete every result" : "Enter findings"
+            : "Write the report for the doctor"}
       </Button>}
 
       {reviewing && (
         <div className="mt-3 rounded-xl border border-teal-200 bg-teal-50 p-3">
-          <p className="text-xs font-semibold uppercase tracking-wide text-teal-700">Step 3 · Review & return</p>
-          <p className="mt-1 text-sm text-teal-950">Check these findings carefully. Confirming completes the order and returns the patient to the doctor when all requested services are done.</p>
-          {panel && <ul className="mt-3 space-y-1 text-sm">{parameters.map((p) => <li key={p.name} className="flex justify-between gap-3"><span>{p.name}</span><strong>{values[p.name]} {p.unit}</strong></li>)}</ul>}
-          {!panel && <p className="mt-3 rounded-lg bg-white p-3 text-sm">{freeText}</p>}
-          {freeText && panel && <p className="mt-3 text-sm text-teal-900">Comment: {freeText}</p>}
+          <p className="text-xs font-semibold uppercase tracking-wide text-teal-700">
+            {isLab ? "Review & send to doctor" : "Step 3 · Review & return"}
+          </p>
+          <p className="mt-1 text-sm text-teal-950">
+            {isLab
+              ? "Check the results and your report carefully. Sending files the report on the patient's record, and the patient returns to the doctor once every requested service is done."
+              : "Check these findings carefully. Confirming completes the order and returns the patient to the doctor when all requested services are done."}
+          </p>
+          {panel && (
+            <ul className="mt-3 space-y-1 text-sm">
+              {parameters.map((p) => {
+                const flag = flagOf(p);
+                return (
+                  <li key={p.name} className="flex justify-between gap-3">
+                    <span>{p.name}</span>
+                    <strong className={flag ? "text-red-700" : undefined}>
+                      {values[p.name]} {p.unit}
+                      {flag ? ` (${flag})` : ""}
+                    </strong>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {!panel && !isLab && <p className="mt-3 rounded-lg bg-white p-3 text-sm">{freeText}</p>}
+          {freeText && panel && !isLab && <p className="mt-3 text-sm text-teal-900">Comment: {freeText}</p>}
+          {isLab && (
+            <div className="mt-3 rounded-lg bg-white p-3">
+              <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">Report to doctor</p>
+              <p className="mt-1 whitespace-pre-wrap text-sm">{report.trim()}</p>
+            </div>
+          )}
           <div className="mt-4 flex gap-2">
             <Button variant="secondary" className="flex-1" disabled={busy} onClick={() => setReviewing(false)}>Back to edit</Button>
-            <Button className="flex-1" disabled={busy} onClick={file}>{busy ? "Saving…" : "Confirm & return"}</Button>
+            <Button className="flex-1" disabled={busy} onClick={file}>
+              {busy ? "Sending…" : isLab ? "Send report to doctor" : "Confirm & return"}
+            </Button>
           </div>
         </div>
       )}

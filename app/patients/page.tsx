@@ -16,6 +16,7 @@ import {
   doctorMap,
   doctorName,
   ordersForVisit,
+  paymentsOf,
   patientName,
   searchPatients,
   visitLocation,
@@ -141,13 +142,12 @@ function PatientHistory({ patientId }: { patientId: string }) {
                   {v.vitals?.temperature || "—"} °C ·{" "}
                   {v.vitals?.bloodPressure || "—"}
                 </p>
-                {v.payment && (
-                  <p className="text-xs text-zinc-500">
-                    Paid: KSh {v.payment.amount.toLocaleString()} ·{" "}
-                    {v.payment.method}
-                    {v.payment.reference ? ` (${v.payment.reference})` : ""}
+                {paymentsOf(v).map((p) => (
+                  <p key={p.id} className="text-xs text-zinc-500">
+                    Paid: KSh {p.amount.toLocaleString()} · {p.method}
+                    {p.reference ? ` (${p.reference})` : ""}
                   </p>
-                )}
+                ))}
 
                 {orders.length > 0 && (
                   <ul className="mt-2 list-disc pl-5 text-xs text-zinc-600">
@@ -157,6 +157,11 @@ function PatientHistory({ patientId }: { patientId: string }) {
                         {o.type === "prescription"
                           ? (o.meds ?? []).map((m) => m.name).join(", ") || "—"
                           : `${o.title}${o.result ? ` — ${o.result}` : ""}`}
+                        {o.report && (
+                          <p className="mt-0.5 whitespace-pre-wrap text-zinc-500">
+                            Lab report{o.reportedBy ? ` (${o.reportedBy})` : ""}: {o.report}
+                          </p>
+                        )}
                       </li>
                     ))}
                   </ul>

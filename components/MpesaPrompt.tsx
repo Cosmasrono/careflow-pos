@@ -33,6 +33,9 @@ export interface StkRequest {
   /** Walk-in counter sale: the outside prescription behind any
    *  prescription-only item, checked before the customer is charged. */
   walkIn?: { prescriber?: string; prescriberFacility?: string };
+  /** Split bill: push only this M-Pesa slice (whole shillings) instead of
+   *  the whole bill; the rest is taken in cash or by card. */
+  splitAmount?: number;
 }
 
 // The server settles stale pushes after 2 minutes; this backstop only fires

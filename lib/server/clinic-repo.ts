@@ -2,9 +2,17 @@
 
 import { createHash, randomBytes } from "crypto";
 import { prisma } from "@/lib/prisma";
-import type { Role } from "@/lib/auth/roles";
+import { ROLES, type Role } from "@/lib/auth/roles";
+import { isDeveloperIdentity } from "@/lib/server/developer";
+import { CLINIC_USERS, superAdminId } from "@/lib/server/accounts";
 import { generateTempPassword, hashPassword } from "@/lib/auth/password";
 import { mpesaConfigured } from "@/lib/server/mpesa";
+import { syncInBackground } from "@/lib/server/amani";
+import {
+  formatClinicDateTime,
+  mailConfigured,
+  sendAppointmentEmail,
+} from "@/lib/server/mail";
 import { type BranchContext, ensureBranchSetup, mapBranch } from "@/lib/server/branches";
 import {
   type ChangeContext,
@@ -14,6 +22,8 @@ import {
   stockFlag,
 } from "@/lib/server/inventory-log";
 import type {
+  Appointment,
+  AppointmentStatus,
   BillingMode,
   ChargeType,
   ClinicData,
@@ -34,6 +44,7 @@ import type {
   Patient,
   Payment,
   PaymentMethod,
+  PaymentPart,
   Priority,
   ServiceItem,
   Shift,
@@ -49,6 +60,25 @@ type VisitRow = Awaited<ReturnType<typeof prisma.visit.findFirstOrThrow>>;
 type OrderRow = Awaited<ReturnType<typeof prisma.order.findFirstOrThrow>>;
 type UserRow = Awaited<ReturnType<typeof prisma.user.findFirstOrThrow>>;
 type MedicineRow = Awaited<ReturnType<typeof prisma.medicine.findFirstOrThrow>>;
+type AppointmentRow = Awaited<ReturnType<typeof prisma.appointment.findFirstOrThrow>>;
+
+function mapAppointment(a: AppointmentRow): Appointment {
+  return {
+    id: a.id,
+    patientId: a.patientId,
+    doctorId: a.doctorId ?? undefined,
+    branchId: a.branchId ?? undefined,
+    visitId: a.visitId ?? undefined,
+    scheduledAt: a.scheduledAt.toISOString(),
+    reason: a.reason,
+    notes: a.notes ?? undefined,
+    status: a.status as AppointmentStatus,
+    bookedBy: a.bookedBy ?? undefined,
+    emailedAt: a.emailedAt ? a.emailedAt.toISOString() : undefined,
+    emailError: a.emailError ?? undefined,
+    createdAt: a.createdAt.toISOString(),
+  };
+}
 
 // The "doctor roster" reception assigns to is just the active doctor users.
 function mapDoctor(u: UserRow): Doctor {
@@ -65,6 +95,7 @@ function mapPatient(p: PatientRow): Patient {
     gender: p.gender as Gender,
     age: p.age,
     phone: p.phone,
+    email: p.email ?? undefined,
     registeredById: p.registeredById ?? undefined,
     createdAt: p.createdAt.toISOString(),
   };
@@ -343,6 +374,8 @@ function mapOrder(o: OrderRow): Order {
         }))
       : undefined,
     result: o.result ?? undefined,
+    report: o.report ?? undefined,
+    reportedBy: o.reportedBy ?? undefined,
     meds: (o.meds as Med[] | undefined)?.length ? (o.meds as Med[]) : undefined,
     createdAt: o.createdAt.toISOString(),
     completedAt: o.completedAt ? o.completedAt.toISOString() : undefined,
@@ -574,6 +607,7 @@ export async function getClinicData(opts?: {
     branches,
     branchStock,
     transfers,
+    appointments,
   ] = await Promise.all([
     prisma.user.findMany({
       where: {
@@ -587,13 +621,15 @@ export async function getClinicData(opts?: {
       orderBy: { name: "asc" },
     }),
     absentUserIds(),
-    // Patients are never edited after registration, so creation time suffices.
+    // New patients, plus any edited since (an email added when booking).
     // The shared walk-in record isn't a patient — keep it out of patient
     // lists, search and counts. Its counter sales still arrive as visits.
     prisma.patient.findMany({
       where: {
         mrn: { not: WALK_IN_MRN },
-        ...(since && { createdAt: { gt: since } }),
+        ...(since && {
+          OR: [{ createdAt: { gt: since } }, { updatedAt: { gt: since } }],
+        }),
       },
       orderBy: { createdAt: "asc" },
     }),
@@ -638,6 +674,17 @@ export async function getClinicData(opts?: {
       orderBy: { createdAt: "desc" },
       take: 50,
     }),
+    // The last month and everything ahead — small enough to send whole.
+    prisma.appointment.findMany({
+      where: {
+        scheduledAt: { gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
+        ...(view && {
+          OR: [{ branchId: view }, { branchId: null }, { branchId: { isSet: false } }],
+        }),
+      },
+      orderBy: { scheduledAt: "asc" },
+      take: 1000,
+    }),
   ]);
   const stockHere = new Map(branchStock.map((s) => [s.medicineId, s.quantity]));
 
@@ -653,6 +700,13 @@ export async function getClinicData(opts?: {
 
   return {
     doctors: doctors.map(mapDoctor),
+    doctorRoster: allDoctors.map((d) => ({
+      id: d.id,
+      name: d.name,
+      branchId: d.branchId ?? undefined,
+      away: absent.has(d.id),
+    })),
+    appointments: appointments.map(mapAppointment),
     patients: patients.map(mapPatient),
     visits: visits.map(mapVisit),
     orders: orders.map(mapOrder),
@@ -719,12 +773,17 @@ export async function registerPatient(input: {
   gender: Gender;
   age: number;
   phone: string;
+  email?: string;
   assignedDoctorId?: ID;
   registeredById?: ID; // stamped from the session by the API route
   branchId?: ID; // stamped from the session: where the patient checked in
 }) {
   const away = await doctorAbsentError(input.assignedDoctorId);
   if (away) return { error: away };
+  const email = input.email?.trim().toLowerCase() || null;
+  if (email && !EMAIL_RE.test(email)) {
+    return { error: "That email address doesn't look right." };
+  }
 
   // Never create a second record for the same national ID — the client's
   // lookup runs against a snapshot that may be stale.
@@ -750,6 +809,7 @@ export async function registerPatient(input: {
       gender: input.gender,
       age: input.age,
       phone: input.phone.trim(),
+      email,
       registeredById: input.registeredById || null,
     },
   });
@@ -835,6 +895,8 @@ export interface StaffUser {
   active: boolean;
   /** Where they work; null = every branch (admins) / main (other staff). */
   branchId: ID | null;
+  /** The clinic's one superadmin. */
+  superAdmin: boolean;
   createdAt: string;
 }
 
@@ -847,6 +909,7 @@ function mapUser(u: UserRow): StaffUser {
     role: u.role as Role,
     active: u.active,
     branchId: u.branchId ?? null,
+    superAdmin: u.superAdmin === true,
     createdAt: u.createdAt.toISOString(),
   };
 }
@@ -880,18 +943,20 @@ async function emailTaken(email: string, exceptId?: ID): Promise<boolean> {
   return Boolean(owner && owner.id !== exceptId);
 }
 
+/** Clinic accounts (the developer's own account doesn't count). */
 export async function userCount(): Promise<number> {
-  return prisma.user.count();
+  return prisma.user.count({ where: CLINIC_USERS });
 }
 
-/** First-run setup: create the very first admin. Refuses once any user exists. */
+/** First-run setup: create the very first admin — the clinic's one
+ *  superadmin. Refuses once any clinic user exists. */
 export async function bootstrapAdmin(input: {
   name: string;
   username: string;
   email: string;
   password: string;
 }): Promise<{ error: string } | { user: StaffUser }> {
-  if ((await prisma.user.count()) > 0) {
+  if ((await userCount()) > 0) {
     return { error: "Setup has already been completed." };
   }
   const username = input.username.trim().toLowerCase();
@@ -904,12 +969,16 @@ export async function bootstrapAdmin(input: {
   if (!email || !validEmail(email)) {
     return { error: "A valid email address is required." };
   }
+  if (isDeveloperIdentity(email) || isDeveloperIdentity(username)) {
+    return { error: "That username or email is reserved." };
+  }
   const user = await prisma.user.create({
     data: {
       username,
       email,
       name: input.name.trim(),
       role: "admin",
+      superAdmin: true,
       passwordHash: await hashPassword(input.password),
       active: true,
     },
@@ -918,7 +987,8 @@ export async function bootstrapAdmin(input: {
 }
 
 export async function listUsers(): Promise<StaffUser[]> {
-  const users = await prisma.user.findMany({ orderBy: { createdAt: "asc" } });
+  await superAdminId(); // older systems: make sure one admin is the superadmin
+  const users = await prisma.user.findMany({ where: CLINIC_USERS, orderBy: { createdAt: "asc" } });
   return users.map(mapUser);
 }
 
@@ -933,6 +1003,11 @@ export async function createUser(input: {
   const username = input.username.trim().toLowerCase();
   if (!username || !input.name.trim()) {
     return { error: "Username and name are required." };
+  }
+  // Only clinic roles; the single developer account lives in .env, not here.
+  if (!ROLES.includes(input.role)) return { error: "Choose a valid role." };
+  if (isDeveloperIdentity(username) || isDeveloperIdentity(input.email)) {
+    return { error: "That username or email is reserved." };
   }
   const branch = await validBranchId(input.branchId);
   if ("error" in branch) return branch;
@@ -990,11 +1065,15 @@ export async function updateUser(input: {
     if ("error" in branch) return branch;
     data.branchId = branch.branchId;
   }
-  if (input.role) data.role = input.role;
+  if (input.role) {
+    if (!ROLES.includes(input.role)) return { error: "Choose a valid role." };
+    data.role = input.role;
+  }
   if (typeof input.active === "boolean") data.active = input.active;
   if (input.password) data.passwordHash = await hashPassword(input.password);
   if (input.email !== undefined) {
     const email = cleanEmail(input.email);
+    if (isDeveloperIdentity(email)) return { error: "That email is reserved." };
     if (email && (await emailTaken(email, input.id))) {
       return { error: "That email is already used by another account." };
     }
@@ -1004,19 +1083,18 @@ export async function updateUser(input: {
   return { user: mapUser(user) };
 }
 
+/** A clinic account by id (never the developer's). */
 export async function getUserById(id: ID): Promise<StaffUser | null> {
   const user = await prisma.user.findUnique({ where: { id } });
-  return user ? mapUser(user) : null;
+  return user && user.role !== "developer" ? mapUser(user) : null;
 }
 
 export async function deleteUser(
   id: ID,
 ): Promise<{ error: string } | { ok: true }> {
   const user = await prisma.user.findUnique({ where: { id } });
-  if (!user) return { error: "User not found." };
-  if (user.email?.toLowerCase() === "ccosmas001@gmail.com") {
-    return { error: "This user cannot be deleted." };
-  }
+  if (!user || user.role === "developer") return { error: "User not found." };
+  if (user.superAdmin) return { error: "The superadmin can't be deleted." };
   await prisma.user.delete({ where: { id } });
   return { ok: true };
 }
@@ -1508,6 +1586,7 @@ export async function payCharges(input: {
   chargeIds: ID[];
   method: PaymentMethod;
   reference?: string;
+  parts?: PaymentPart[]; // a split bill, e.g. part M-Pesa, part cash
   takenBy?: string;
 }): Promise<{ error: string } | void> {
   const visit = await prisma.visit.findUnique({ where: { id: input.visitId } });
@@ -1525,57 +1604,24 @@ export async function payCharges(input: {
 
   // Same rule as the pharmacy checkout: with PayHero configured, an M-Pesa
   // payment must point at a push we actually saw succeed, for this exact
-  // amount. `reference` is the CheckoutRequestID; the receipt replaces it.
-  let reference = input.reference?.trim() || undefined;
-  if (input.method === "mpesa" && mpesaConfigured()) {
-    const tx = reference
-      ? await prisma.mpesaTransaction.findUnique({
-          where: { checkoutRequestId: reference },
-        })
-      : null;
-    if (!tx) {
-      return { error: "Send the M-Pesa request and wait for it to confirm." };
-    }
-    if (tx.status !== "success") {
-      return { error: "The M-Pesa payment has not been confirmed yet." };
-    }
-    if (tx.amount !== Math.max(1, Math.round(total))) {
-      return {
-        error:
-          "The bill changed after the M-Pesa request. Send a new payment request.",
-      };
-    }
-    if (tx.visitId && tx.visitId !== input.visitId) {
-      return { error: "That M-Pesa payment was used for another visit." };
-    }
-    // A visit pays at more than one gate, so being tied to this visit is not
-    // enough — the same push must not settle a second gate for free.
-    const alreadySpent = visit.payments.some(
-      (p) =>
-        p.reference &&
-        (p.reference === tx.receipt || p.reference === tx.checkoutRequestId),
-    );
-    if (alreadySpent) {
-      return { error: "That M-Pesa payment was already used on this visit." };
-    }
-    await prisma.mpesaTransaction.update({
-      where: { checkoutRequestId: tx.checkoutRequestId },
-      data: { visitId: input.visitId },
-    });
-    reference = tx.receipt ?? tx.checkoutRequestId;
-  }
+  // amount. A visit pays at more than one gate, so a push already booked on
+  // this visit must not settle a second gate for free.
+  const resolved = await resolvePayment(
+    input,
+    total,
+    input.visitId,
+    visit.payments.map((p) => p.reference ?? "").filter(Boolean),
+  );
+  if ("error" in resolved) return resolved;
 
   const paidAt = new Date();
-  const payment = {
-    id: crypto.randomUUID(),
-    amount: total,
-    method: input.method,
-    reference: reference ?? null,
+  const payments = paymentRows(
+    resolved.parts,
+    settling.map((c) => c.id),
     paidAt,
-    covers: settling.map((c) => c.id),
-    takenBy: input.takenBy ?? null,
-  };
-  const charges = settleCharges(visit.charges, settling, payment.id, paidAt);
+    input.takenBy,
+  );
+  const charges = settleCharges(visit.charges, settling, payments[0].id, paidAt);
 
   // Releasing the gate: the patient moves on only once nothing of that kind is
   // still outstanding — a doctor may have ordered three tests and been paid
@@ -1598,7 +1644,7 @@ export async function payCharges(input: {
     where: { id: input.visitId },
     data: {
       charges: { set: charges },
-      payments: { push: payment },
+      payments: { push: payments },
       ...(status !== visit.status ? { status, timeline: stage(status) } : {}),
     },
   });
@@ -1659,18 +1705,30 @@ export async function startServiceOrder(input: { orderId: ID }) {
 }
 
 /** File a service result. Labs report per-parameter values against the catalog
- *  panel; radiology and procedures report a free-text finding. The low/high
+ *  panel plus the technician's written report to the doctor; radiology and
+ *  procedures report a free-text finding. The low/high
  *  flag is derived here from the catalog's reference range rather than trusted
  *  from the client, so a range correction can't be contradicted by old data. */
 export async function completeServiceOrder(input: {
   orderId: ID;
   result?: string;
   results?: LabResult[];
+  report?: string;
+  reportedBy?: string; // stamped from the session by the API route
+  reportedById?: ID;
 }): Promise<{ error: string } | void> {
   const existing = await prisma.order.findUnique({
     where: { id: input.orderId },
   });
   if (!existing) return { error: "Order not found." };
+  if (existing.status === "completed") {
+    return { error: "This result has already been filed." };
+  }
+  const isLab = existing.type === "lab";
+  const report = input.report?.trim();
+  if (isLab && !report) {
+    return { error: "Write the lab report for the doctor before filing." };
+  }
 
   const item = existing.serviceItemId
     ? await prisma.serviceItem.findUnique({
@@ -1704,7 +1762,8 @@ export async function completeServiceOrder(input: {
     });
 
   const freeText = input.result?.trim();
-  if (results.length === 0 && !freeText) {
+  // A lab test with no parameter panel is reported through the report alone.
+  if (results.length === 0 && !freeText && !(isLab && report)) {
     return { error: "Enter a result before filing it." };
   }
 
@@ -1714,6 +1773,9 @@ export async function completeServiceOrder(input: {
       status: "completed",
       results: { set: results },
       result: freeText || null,
+      report: report || null,
+      reportedBy: report ? (input.reportedBy ?? null) : null,
+      reportedById: report ? (input.reportedById ?? null) : null,
       completedAt: new Date(),
     },
   });
@@ -1931,6 +1993,7 @@ async function claimMpesa(
   rawReference: string | undefined,
   total: number,
   visitId: ID,
+  spentRefs: string[] = [],
 ): Promise<{ error: string } | { reference: string | undefined }> {
   const reference = rawReference?.trim() || undefined;
   if (method !== "mpesa" || !mpesaConfigured()) return { reference };
@@ -1954,6 +2017,11 @@ async function claimMpesa(
   if (tx.visitId && tx.visitId !== visitId) {
     return { error: "That M-Pesa payment was used for another sale." };
   }
+  if (
+    spentRefs.some((r) => r === tx.receipt || r === tx.checkoutRequestId)
+  ) {
+    return { error: "That M-Pesa payment was already used on this visit." };
+  }
   await prisma.mpesaTransaction.update({
     where: { checkoutRequestId: tx.checkoutRequestId },
     data: { visitId },
@@ -1961,10 +2029,108 @@ async function claimMpesa(
   return { reference: tx.receipt ?? tx.checkoutRequestId };
 }
 
+const PAYMENT_METHODS: PaymentMethod[] = ["cash", "mpesa", "card"];
+const PAYMENT_LABELS: Record<PaymentMethod, string> = {
+  cash: "cash",
+  mpesa: "M-Pesa",
+  card: "card",
+};
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const ksh = (n: number) =>
+  `KSh ${n.toLocaleString("en-KE", { maximumFractionDigits: 2 })}`;
+
+/** How a bill of `total` is being paid, with any M-Pesa behind it claimed.
+ *  Without `parts` the whole bill goes on `method`, as it always has. With
+ *  them the bill is split across methods (e.g. 200 M-Pesa + 500 cash), and
+ *  the slices must add up to the bill exactly. Everything is validated before
+ *  any M-Pesa push is claimed, so a rejected split never burns a payment. */
+async function resolvePayment(
+  input: { method: PaymentMethod; reference?: string; parts?: PaymentPart[] },
+  total: number,
+  visitId: ID,
+  spentRefs: string[] = [],
+): Promise<{ error: string } | { parts: PaymentPart[] }> {
+  if (!input.parts?.length) {
+    if (!PAYMENT_METHODS.includes(input.method)) {
+      return { error: "Choose a payment method." };
+    }
+    const claim = await claimMpesa(input.method, input.reference, total, visitId, spentRefs);
+    if ("error" in claim) return claim;
+    return { parts: [{ method: input.method, amount: total, reference: claim.reference }] };
+  }
+
+  const parts: PaymentPart[] = input.parts.map((p) => ({
+    method: p.method,
+    amount: round2(Number(p.amount)),
+    reference: p.reference?.trim() || undefined,
+  }));
+  if (parts.length < 2) {
+    return { error: "A split payment needs at least two payment methods." };
+  }
+  for (const p of parts) {
+    if (!PAYMENT_METHODS.includes(p.method)) {
+      return { error: "Choose a payment method for each part." };
+    }
+    if (!Number.isFinite(p.amount) || p.amount <= 0) {
+      return { error: "Enter an amount for each part of the split." };
+    }
+  }
+  if (new Set(parts.map((p) => p.method)).size !== parts.length) {
+    return { error: "Use each payment method only once in a split." };
+  }
+  const sum = round2(parts.reduce((s, p) => s + p.amount, 0));
+  if (Math.abs(sum - round2(total)) > 0.009) {
+    return {
+      error: `The split adds up to ${ksh(sum)}, but the bill is ${ksh(round2(total))}.`,
+    };
+  }
+  for (const p of parts) {
+    if (p.method === "mpesa" && mpesaConfigured() && !Number.isInteger(p.amount)) {
+      return { error: "The M-Pesa part must be in whole shillings." };
+    }
+    if (p.method !== "cash" && !p.reference) {
+      return { error: `Enter the reference for the ${PAYMENT_LABELS[p.method]} part.` };
+    }
+  }
+  for (const p of parts) {
+    if (p.method !== "mpesa") continue;
+    const claim = await claimMpesa("mpesa", p.reference, p.amount, visitId, spentRefs);
+    if ("error" in claim) return claim;
+    p.reference = claim.reference;
+  }
+  return { parts };
+}
+
+/** One VisitPayment per slice of the bill. Every slice covers the same
+ *  charges; the charges point at the first slice's id. */
+function paymentRows(
+  parts: PaymentPart[],
+  covers: ID[],
+  paidAt: Date,
+  takenBy: string | undefined,
+) {
+  return parts.map((p) => ({
+    id: crypto.randomUUID(),
+    amount: p.amount,
+    method: p.method,
+    reference: p.reference ?? null,
+    paidAt,
+    covers,
+    takenBy: takenBy ?? null,
+  }));
+}
+
+/** The slice that stands in for the whole bill on the legacy single-payment
+ *  field: the biggest one. */
+function mainPart(parts: PaymentPart[]): PaymentPart {
+  return parts.reduce((a, b) => (b.amount > a.amount ? b : a));
+}
+
 export async function checkoutVisit(input: {
   visitId: ID;
   method: PaymentMethod;
   reference?: string;
+  parts?: PaymentPart[]; // a split bill, e.g. part M-Pesa, part cash
   items: { medicineId: ID; quantity: number }[];
   takenBy?: string;
   takenByUserId?: ID; // stamped from the session, to find the open till
@@ -2013,18 +2179,23 @@ export async function checkoutVisit(input: {
   const settling = [...outstanding, ...pharmacyCharges];
   const total = totalOf(settling);
 
-  const claim = await claimMpesa(input.method, input.reference, total, input.visitId);
-  if ("error" in claim) return claim;
-  const reference = claim.reference;
+  const resolved = await resolvePayment(input, total, input.visitId);
+  if ("error" in resolved) return resolved;
+  const main = mainPart(resolved.parts);
 
   // One transaction: a failure mid-way must not leave stock decremented
   // without the visit closed (or vice versa), or a retry would sell twice.
   const paidAt = new Date();
-  const paymentId = crypto.randomUUID();
+  const payments = paymentRows(
+    resolved.parts,
+    settling.map((c) => c.id),
+    paidAt,
+    input.takenBy,
+  );
   const charges = settleCharges(
     [...visit.charges, ...pharmacyCharges],
     settling,
-    paymentId,
+    payments[0].id,
     paidAt,
   );
   // Reads happen before the transaction; inside it there are only writes.
@@ -2049,7 +2220,9 @@ export async function checkoutVisit(input: {
       where: { visitId: input.visitId, type: "prescription" },
       data: { status: "completed", completedAt: new Date() },
     });
-    if (shift) await addToShift(tx, shift.id, input.method, total);
+    if (shift) {
+      for (const p of resolved.parts) await addToShift(tx, shift.id, p.method, p.amount);
+    }
     await tx.visit.update({
       where: { id: input.visitId },
       data: {
@@ -2058,24 +2231,14 @@ export async function checkoutVisit(input: {
         saleItems,
         shiftId: shift?.id ?? null,
         charges: { set: charges },
-        payments: {
-          push: {
-            id: paymentId,
-            amount: total,
-            method: input.method,
-            reference: reference ?? null,
-            paidAt,
-            covers: settling.map((c) => c.id),
-            takenBy: input.takenBy ?? null,
-          },
-        },
+        payments: { push: payments },
         // Legacy single-payment field, still written so the pre-charges
         // reporting path keeps working for visits closed at the POS.
         payment: {
           set: {
             amount: total,
-            method: input.method,
-            reference: reference ?? null,
+            method: main.method,
+            reference: main.reference ?? null,
             paidAt,
           },
         },
@@ -2089,8 +2252,8 @@ export async function checkoutVisit(input: {
   return {
     payment: {
       amount: total,
-      method: input.method,
-      reference,
+      method: main.method,
+      reference: main.reference,
       paidAt: paidAt.toISOString(),
     },
   };
@@ -2433,6 +2596,7 @@ const cleanText = (s: string | undefined, max = 120) => s?.trim().slice(0, max) 
 export async function sellWalkIn(input: {
   method: PaymentMethod;
   reference?: string;
+  parts?: PaymentPart[]; // a split bill, e.g. part M-Pesa, part cash
   items: { medicineId: ID; quantity: number }[];
   customerName?: string;
   customerPhone?: string;
@@ -2447,7 +2611,7 @@ export async function sellWalkIn(input: {
     .map((i) => ({ medicineId: i.medicineId, quantity: Math.round(Number(i.quantity)) }))
     .filter((i) => i.quantity > 0);
   if (items.length === 0) return { error: "The cart is empty — add at least one medicine." };
-  if (!["cash", "mpesa", "card"].includes(input.method)) {
+  if (!input.parts?.length && !PAYMENT_METHODS.includes(input.method)) {
     return { error: "Choose a payment method." };
   }
 
@@ -2456,8 +2620,12 @@ export async function sellWalkIn(input: {
 
   // A retried M-Pesa sale (the reply got lost after payment) must not sell
   // twice: if this payment already closed a walk-in sale, hand that back.
-  const ref = input.reference?.trim();
-  if (input.method === "mpesa" && ref && mpesaConfigured()) {
+  const ref = input.parts?.length
+    ? input.parts.find((p) => p.method === "mpesa")?.reference?.trim()
+    : input.method === "mpesa"
+      ? input.reference?.trim()
+      : undefined;
+  if (ref && mpesaConfigured()) {
     const tx = await prisma.mpesaTransaction.findUnique({ where: { checkoutRequestId: ref } });
     if (tx?.visitId) {
       const done = await prisma.visit.findUnique({ where: { id: tx.visitId } });
@@ -2491,12 +2659,18 @@ export async function sellWalkIn(input: {
   }
 
   const total = totalOf(pharmacyCharges);
-  const claim = await claimMpesa(input.method, input.reference, total, visitId);
-  if ("error" in claim) return claim;
+  const resolved = await resolvePayment(input, total, visitId);
+  if ("error" in resolved) return resolved;
+  const main = mainPart(resolved.parts);
 
   const paidAt = new Date();
-  const paymentId = crypto.randomUUID();
-  const charges = settleCharges(pharmacyCharges, pharmacyCharges, paymentId, paidAt);
+  const payments = paymentRows(
+    resolved.parts,
+    pharmacyCharges.map((c) => c.id),
+    paidAt,
+    input.takenBy,
+  );
+  const charges = settleCharges(pharmacyCharges, pharmacyCharges, payments[0].id, paidAt);
   // Reads happen before the transaction; inside it there are only writes.
   const [patientId, shift, fefo] = await Promise.all([
     walkInPatientId(),
@@ -2516,7 +2690,9 @@ export async function sellWalkIn(input: {
     }
     // Clear the earliest-expiring batches first.
     await applyFefo(tx, fefo);
-    if (shift) await addToShift(tx, shift.id, input.method, total);
+    if (shift) {
+      for (const p of resolved.parts) await addToShift(tx, shift.id, p.method, p.amount);
+    }
     await tx.visit.create({
       data: {
         id: visitId,
@@ -2537,21 +2713,11 @@ export async function sellWalkIn(input: {
         billingMode: "pay-at-end",
         charges,
         saleItems,
-        payments: [
-          {
-            id: paymentId,
-            amount: total,
-            method: input.method,
-            reference: claim.reference ?? null,
-            paidAt,
-            covers: charges.map((c) => c.id),
-            takenBy: input.takenBy ?? null,
-          },
-        ],
+        payments,
         payment: {
           amount: total,
-          method: input.method,
-          reference: claim.reference ?? null,
+          method: main.method,
+          reference: main.reference ?? null,
           paidAt,
         },
       },
@@ -2565,11 +2731,254 @@ export async function sellWalkIn(input: {
     visitId,
     payment: {
       amount: total,
-      method: input.method,
-      reference: claim.reference,
+      method: main.method,
+      reference: main.reference,
       paidAt: paidAt.toISOString(),
     },
   };
+}
+
+// --- appointments --------------------------------------------------------------
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// A doctor isn't booked twice within this window.
+const APPOINTMENT_SLOT_MS = 15 * 60_000;
+const CLINIC_TZ = process.env.CLINIC_TIMEZONE ?? "Africa/Nairobi";
+
+/** A future time picked on the form (a little grace for a slow submit). */
+function parseAppointmentTime(raw: string | undefined): Date | { error: string } {
+  const at = raw ? new Date(raw) : null;
+  if (!at || Number.isNaN(at.getTime())) return { error: "Pick a date and time." };
+  if (at.getTime() < Date.now() - 5 * 60_000) {
+    return { error: "That time has already passed. Pick a future date and time." };
+  }
+  return at;
+}
+
+/** The doctor to book: an active doctor account, or nobody in particular. */
+async function appointmentDoctor(
+  doctorId: ID | undefined,
+): Promise<{ error: string } | { doctor: { id: ID; name: string } | null }> {
+  if (!doctorId) return { doctor: null };
+  const doctor = await prisma.user.findUnique({ where: { id: doctorId } });
+  if (!doctor || doctor.role !== "doctor" || !doctor.active) {
+    return { error: "Choose a doctor from the list." };
+  }
+  return { doctor: { id: doctor.id, name: doctor.name } };
+}
+
+/** Why this doctor can't take a booking at `at`: on approved leave that day,
+ *  or already booked within the same slot. */
+async function doctorUnavailable(
+  doctor: { id: ID; name: string },
+  at: Date,
+  exceptId?: ID,
+): Promise<string | null> {
+  // Leave is stored as UTC midnights of the picked days; compare the
+  // appointment's calendar day in the clinic's time zone the same way.
+  const day = new Date(`${at.toLocaleDateString("en-CA", { timeZone: CLINIC_TZ })}T00:00:00Z`);
+  const onLeave = await prisma.activityRequest.findFirst({
+    where: {
+      userId: doctor.id,
+      type: "leave",
+      status: "approved",
+      startDate: { lte: day },
+      endDate: { gte: day },
+    },
+  });
+  if (onLeave) return `${doctor.name} is on leave that day. Pick another day or doctor.`;
+
+  const clash = await prisma.appointment.findFirst({
+    where: {
+      doctorId: doctor.id,
+      status: "booked",
+      scheduledAt: {
+        gt: new Date(at.getTime() - APPOINTMENT_SLOT_MS),
+        lt: new Date(at.getTime() + APPOINTMENT_SLOT_MS),
+      },
+      ...(exceptId && { id: { not: exceptId } }),
+    },
+  });
+  if (clash) {
+    return `${doctor.name} already has an appointment at ${formatClinicDateTime(clash.scheduledAt)}. Pick another time or doctor.`;
+  }
+  return null;
+}
+
+/** Email the patient about their appointment and record how it went. Never
+ *  throws: a failed email must not undo the booking. Returns why it didn't
+ *  go out, or null once sent. */
+async function notifyAppointment(
+  id: ID,
+  kind: "booked" | "moved" | "cancelled" | "reminder",
+): Promise<string | null> {
+  const a = await prisma.appointment.findUnique({ where: { id } });
+  if (!a) return "Appointment not found.";
+  const patient = await prisma.patient.findUnique({ where: { id: a.patientId } });
+  let emailError: string | null = null;
+  if (!patient?.email) {
+    emailError = "No email address on file";
+  } else if (!mailConfigured()) {
+    emailError = "Email is not set up on the server";
+  } else {
+    const [doctor, branch] = await Promise.all([
+      a.doctorId ? prisma.user.findUnique({ where: { id: a.doctorId } }) : null,
+      a.branchId ? prisma.branch.findUnique({ where: { id: a.branchId } }) : null,
+    ]);
+    try {
+      await sendAppointmentEmail({
+        to: patient.email,
+        patientName: `${patient.firstName} ${patient.lastName}`,
+        kind,
+        scheduledAt: a.scheduledAt,
+        reason: a.reason,
+        doctorName: doctor?.name,
+        branchName: branch?.name,
+        branchAddress: branch?.address ?? undefined,
+        branchPhone: branch?.phone ?? undefined,
+      });
+    } catch (err) {
+      console.error("Appointment email failed", err);
+      emailError = "The email could not be sent";
+    }
+  }
+  await prisma.appointment.update({
+    where: { id },
+    data: emailError ? { emailError } : { emailedAt: new Date(), emailError: null },
+  });
+  return emailError;
+}
+
+/** Book a visit for later and email the patient. Doctors book follow-ups from
+ *  the consultation (passing `visitId`); reception books from the
+ *  appointments page. An email typed on the form is saved to the patient. */
+export async function bookAppointment(input: {
+  patientId: ID;
+  doctorId?: ID;
+  scheduledAt: string;
+  reason: string;
+  notes?: string;
+  visitId?: ID;
+  email?: string;
+  bookedBy?: string; // stamped from the session
+  bookedById?: ID;
+  branchId?: ID; // stamped from the session: the branch booking it
+}): Promise<{ error: string } | void> {
+  const patient = await prisma.patient.findUnique({ where: { id: input.patientId } });
+  if (!patient || patient.mrn === WALK_IN_MRN) return { error: "Choose a patient." };
+  const reason = input.reason?.trim();
+  if (!reason) return { error: "Enter the reason for the appointment." };
+  const at = parseAppointmentTime(input.scheduledAt);
+  if ("error" in at) return at;
+  const picked = await appointmentDoctor(input.doctorId);
+  if ("error" in picked) return picked;
+  if (picked.doctor) {
+    const busy = await doctorUnavailable(picked.doctor, at);
+    if (busy) return { error: busy };
+  }
+  const email = input.email?.trim().toLowerCase();
+  if (email && !EMAIL_RE.test(email)) {
+    return { error: "That email address doesn't look right." };
+  }
+  if (email && email !== patient.email) {
+    await prisma.patient.update({ where: { id: patient.id }, data: { email } });
+  }
+  // A follow-up belongs to the branch the consultation happened at.
+  const visit = input.visitId
+    ? await prisma.visit.findUnique({ where: { id: input.visitId }, select: { branchId: true } })
+    : null;
+  const appointment = await prisma.appointment.create({
+    data: {
+      patientId: patient.id,
+      doctorId: picked.doctor?.id ?? null,
+      branchId: visit?.branchId ?? input.branchId ?? (await ensureBranchSetup()),
+      visitId: visit ? input.visitId : null,
+      scheduledAt: at,
+      reason: reason.slice(0, 200),
+      notes: input.notes?.trim().slice(0, 1000) || null,
+      status: "booked",
+      bookedBy: input.bookedBy ?? null,
+      bookedById: input.bookedById ?? null,
+    },
+  });
+  await notifyAppointment(appointment.id, "booked");
+  syncInBackground(appointment.id); // Amani: reminder call before the visit
+}
+
+/** Move a booked appointment (and/or change its doctor); the patient is
+ *  emailed the new time. */
+export async function rescheduleAppointment(input: {
+  id: ID;
+  scheduledAt: string;
+  doctorId?: ID;
+  fromAmani?: boolean; // moved on Amani's call: Amani already knows, don't send it back
+}): Promise<{ error: string } | void> {
+  const existing = await prisma.appointment.findUnique({ where: { id: input.id } });
+  if (!existing) return { error: "Appointment not found." };
+  if (existing.status !== "booked") {
+    return { error: "Only a booked appointment can be moved." };
+  }
+  const at = parseAppointmentTime(input.scheduledAt);
+  if ("error" in at) return at;
+  const picked = await appointmentDoctor(input.doctorId);
+  if ("error" in picked) return picked;
+  if (picked.doctor) {
+    const busy = await doctorUnavailable(picked.doctor, at, existing.id);
+    if (busy) return { error: busy };
+  }
+  await prisma.appointment.update({
+    where: { id: existing.id },
+    data: { scheduledAt: at, doctorId: picked.doctor?.id ?? null },
+  });
+  await notifyAppointment(existing.id, "moved");
+  if (!input.fromAmani) syncInBackground(existing.id);
+}
+
+/** Close out a booked appointment: the patient came, didn't come, or it was
+ *  called off (which emails the patient). */
+export async function setAppointmentStatus(input: {
+  id: ID;
+  status: AppointmentStatus;
+  fromAmani?: boolean; // cancelled on Amani's call: Amani already knows
+}): Promise<{ error: string } | void> {
+  if (!["attended", "missed", "cancelled"].includes(input.status)) {
+    return { error: "Unknown appointment status." };
+  }
+  const existing = await prisma.appointment.findUnique({ where: { id: input.id } });
+  if (!existing) return { error: "Appointment not found." };
+  if (existing.status !== "booked") {
+    return { error: `This appointment is already ${existing.status}.` };
+  }
+  await prisma.appointment.update({
+    where: { id: existing.id },
+    data: { status: input.status },
+  });
+  if (input.status === "cancelled") await notifyAppointment(existing.id, "cancelled");
+  // Cancelled here: stop Amani's reminder call. (Attended / missed: the visit is over anyway.)
+  if (input.status === "cancelled" && !input.fromAmani) syncInBackground(existing.id);
+}
+
+/** Send the confirmation again (e.g. after adding the patient's email), or,
+ *  with `reminder`, a reminder of the day, time and doctor. */
+export async function resendAppointmentEmail(input: {
+  id: ID;
+  email?: string;
+  reminder?: boolean;
+}): Promise<{ error: string } | void> {
+  const existing = await prisma.appointment.findUnique({ where: { id: input.id } });
+  if (!existing) return { error: "Appointment not found." };
+  if (existing.status !== "booked") {
+    return { error: "Only a booked appointment can be emailed." };
+  }
+  const email = input.email?.trim().toLowerCase();
+  if (email) {
+    if (!EMAIL_RE.test(email)) return { error: "That email address doesn't look right." };
+    await prisma.patient.update({ where: { id: existing.patientId }, data: { email } });
+  }
+  const failed = await notifyAppointment(existing.id, input.reminder ? "reminder" : "booked");
+  // Also the retry for Amani, if sending the appointment there failed earlier.
+  syncInBackground(existing.id);
+  if (failed) return { error: `Not emailed: ${failed}.` };
 }
 
 // --- expenses (admin) --------------------------------------------------------

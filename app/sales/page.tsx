@@ -37,7 +37,9 @@ interface SaleRow {
   units: number;
   medicineTotal: number;
   collected: number; // everything taken at checkout (clinic: incl. consultation etc.)
-  method: PaymentMethod | null;
+  /** Every method used at checkout — more than one on a split payment. */
+  methods: PaymentMethod[];
+  methodLabel: string;
   reference: string | null;
   cashier: string | null;
   prescriber: string | null;
@@ -80,6 +82,8 @@ export default function SalesPage() {
           (latest, p) => (!latest || p.paidAt > latest.paidAt ? p : latest),
           null,
         );
+        // A split checkout books one payment per method, all at the same moment.
+        const closing = last ? payments.filter((p) => p.paidAt === last.paidAt) : [];
         const items = (v.saleItems ?? []).map((i) => ({ name: i.name, quantity: i.quantity, unitPrice: i.unitPrice }));
         const walkIn = isWalkIn(v);
         return {
@@ -91,9 +95,15 @@ export default function SalesPage() {
           items,
           units: items.reduce((s, i) => s + i.quantity, 0),
           medicineTotal: items.reduce((s, i) => s + i.quantity * i.unitPrice, 0),
-          collected: last?.amount ?? 0,
-          method: last?.method ?? null,
-          reference: last?.reference ?? null,
+          collected: closing.reduce((t, p) => t + p.amount, 0),
+          methods: closing.map((p) => p.method),
+          methodLabel:
+            closing.length > 1
+              ? `Split: ${closing.map((p) => `${METHOD_LABELS[p.method]} ${money(p.amount)}`).join(" + ")}`
+              : closing[0]
+                ? METHOD_LABELS[closing[0].method]
+                : "",
+          reference: closing.map((p) => p.reference).filter(Boolean).join(", ") || null,
           cashier: last?.takenBy ?? null,
           prescriber: v.walkIn?.prescriber
             ? `${v.walkIn.prescriber}${v.walkIn.prescriberFacility ? `, ${v.walkIn.prescriberFacility}` : ""}`
@@ -111,7 +121,7 @@ export default function SalesPage() {
     return inPeriod.filter(
       (s) =>
         (source === "all" || (source === "walk-in") === s.walkIn) &&
-        (method === "all" || s.method === method) &&
+        (method === "all" || s.methods.includes(method)) &&
         (!q ||
           `${s.customer} ${s.mrn} ${s.reference ?? ""} ${s.cashier ?? ""} ${s.items.map((i) => i.name).join(" ")}`
             .toLowerCase()
@@ -148,7 +158,7 @@ export default function SalesPage() {
           { header: "Units", value: (s) => s.units },
           { header: "Medicine total (KSh)", value: (s) => Math.round(s.medicineTotal) },
           { header: "Collected at checkout (KSh)", value: (s) => Math.round(s.collected) },
-          { header: "Method", value: (s) => (s.method ? METHOD_LABELS[s.method] : "") },
+          { header: "Method", value: (s) => s.methodLabel },
           { header: "Reference", value: (s) => s.reference ?? "" },
           { header: "Cashier", value: (s) => s.cashier ?? "" },
           { header: "Outside prescription", value: (s) => s.prescriber ?? "" },
@@ -270,7 +280,7 @@ export default function SalesPage() {
                       </td>
                       <td className="py-2.5 text-right font-semibold tabular-nums">{money(s.medicineTotal)}</td>
                       <td className="py-2.5 pl-4 text-xs text-zinc-600">
-                        {s.method ? METHOD_LABELS[s.method] : "—"}
+                        {s.methodLabel || "—"}
                         {s.reference && <span className="ml-1 font-mono text-[10px] text-zinc-400">{s.reference}</span>}
                       </td>
                       <td className="py-2.5 pr-4 text-xs text-zinc-600">{s.cashier ?? "—"}</td>

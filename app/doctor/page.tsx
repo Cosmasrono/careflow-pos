@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import {
   addPrescription,
@@ -36,6 +36,8 @@ import {
   visitLocation,
   visitsByStatus,
 } from "@/lib/selectors";
+import { AppointmentForm, dateTimeOf } from "@/components/AppointmentForm";
+import { useNow } from "@/lib/useNow";
 
 export default function DoctorPage() {
   const data = useClinic();
@@ -205,6 +207,7 @@ function ConsultPanel({ visitId }: { visitId: string }) {
   const [medDrafts, setMedDrafts] = useState<MedDraft[]>([{ ...blankMed }]);
   const [finalizeError, setFinalizeError] = useState<string | null>(null);
   const [finalizing, setFinalizing] = useState(false);
+  const [bookingFollowUp, setBookingFollowUp] = useState(false);
 
   // The doctor either sends the patient for tests or prescribes — never both
   // forms at once. Returning patients (results in) default to prescribing.
@@ -368,6 +371,22 @@ function ConsultPanel({ visitId }: { visitId: string }) {
         </div>
       )}
 
+      {/* Follow-up appointments */}
+      <FollowUps
+        patientId={patient.id}
+        open={bookingFollowUp}
+        onOpen={() => setBookingFollowUp(true)}
+      >
+        <AppointmentForm
+          patient={patient}
+          visitId={visit.id}
+          defaultDoctorId={visit.assignedDoctorId}
+          defaultReason="Follow-up review"
+          onDone={() => setBookingFollowUp(false)}
+          onCancel={() => setBookingFollowUp(false)}
+        />
+      </FollowUps>
+
       {/* Existing orders + results */}
       {orders.length > 0 && (
         <div className="mt-5">
@@ -412,6 +431,22 @@ function ConsultPanel({ visitId }: { visitId: string }) {
                   <p className="mt-2 rounded bg-green-50 p-2 text-xs text-green-800">
                     Result: {o.result}
                   </p>
+                )}
+                {o.report && (
+                  <div className="mt-2 rounded border-l-4 border-teal-500 bg-teal-50 p-2 text-xs text-teal-950">
+                    <p className="font-semibold uppercase tracking-wide text-teal-700">
+                      Lab report
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap">{o.report}</p>
+                    <p className="mt-1.5 text-[11px] text-teal-700">
+                      {o.reportedBy ? `${o.reportedBy}` : "Lab technician"}
+                      {o.completedAt &&
+                        ` · ${new Date(o.completedAt).toLocaleString("en-KE", {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        })}`}
+                    </p>
+                  </div>
                 )}
                 {o.meds && (
                   <ul className="mt-2 list-disc pl-5 text-xs text-zinc-600">
@@ -866,3 +901,57 @@ function PrescriptionForm({
   );
 }
 
+/** The patient's upcoming appointments, and the doctor's "book follow-up"
+ *  form (passed in as children) once opened. */
+function FollowUps({
+  patientId,
+  open,
+  onOpen,
+  children,
+}: {
+  patientId: string;
+  open: boolean;
+  onOpen: () => void;
+  children: ReactNode;
+}) {
+  const data = useClinic();
+  const now = useNow();
+  const upcoming = data.appointments
+    .filter(
+      (a) =>
+        a.patientId === patientId &&
+        a.status === "booked" &&
+        new Date(a.scheduledAt).getTime() >= now,
+    )
+    .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
+  return (
+    <div className="mt-5">
+      <div className="mb-2 flex items-center justify-between">
+        <h3 className="text-sm font-semibold text-zinc-700">Follow-up</h3>
+        {!open && (
+          <Button size="sm" variant="secondary" onClick={onOpen}>
+            Book follow-up
+          </Button>
+        )}
+      </div>
+      {upcoming.length > 0 && (
+        <ul className="mb-2 flex flex-col gap-1 text-sm">
+          {upcoming.map((a) => (
+            <li key={a.id} className="flex justify-between gap-3 rounded-lg bg-sky-50 px-3 py-2 text-sky-900">
+              <span>
+                {dateTimeOf(a.scheduledAt)} · {a.reason}
+              </span>
+              <span className="text-xs">
+                {a.emailedAt ? "✓ emailed" : a.emailError ? "not emailed" : ""}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!open && upcoming.length === 0 && (
+        <p className="text-xs text-zinc-500">No follow-up booked.</p>
+      )}
+      {open && <div className="rounded-xl border border-zinc-200 p-3">{children}</div>}
+    </div>
+  );
+}

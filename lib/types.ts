@@ -44,6 +44,7 @@ export interface Patient {
   gender: Gender;
   age: number;
   phone: string;
+  email?: string; // where appointment confirmations go
   registeredById?: ID; // staff member who onboarded them
   createdAt: string;
 }
@@ -225,6 +226,15 @@ export interface Expense {
 
 export type PaymentMethod = "cash" | "mpesa" | "card";
 
+/** One slice of a split bill, e.g. KSh 200 by M-Pesa and KSh 500 in cash.
+ *  Each slice is booked as its own VisitPayment, so takings by method stay
+ *  correct everywhere they are summed. */
+export interface PaymentPart {
+  method: PaymentMethod;
+  amount: number;
+  reference?: string;
+}
+
 /** Legacy shape — a single lump payment recorded at the pharmacy POS. Kept for
  *  old records; new visits use `payments` + `charges` instead. */
 export interface Payment {
@@ -294,6 +304,10 @@ export interface Order {
    *  and procedure still use the free-text `result` below. */
   results?: LabResult[];
   result?: string; // filled by radiology/procedure (free-text)
+  /** The lab technician's written report to the doctor — their summary and
+   *  interpretation of the findings. Filed with every lab result. */
+  report?: string;
+  reportedBy?: string; // name of the technician who filed the report
   meds?: Med[]; // only for type === "prescription"
   createdAt: string;
   completedAt?: string;
@@ -361,8 +375,40 @@ export interface MpesaTxn {
   createdAt: string;
 }
 
+export type AppointmentStatus = "booked" | "attended" | "missed" | "cancelled";
+
+/** A booked future visit, usually a follow-up. */
+export interface Appointment {
+  id: ID;
+  patientId: ID;
+  doctorId?: ID; // absent = whichever doctor is free
+  branchId?: ID;
+  visitId?: ID; // the consultation that asked for it
+  scheduledAt: string;
+  reason: string;
+  notes?: string;
+  status: AppointmentStatus;
+  bookedBy?: string;
+  emailedAt?: string; // when the patient was last emailed about it
+  emailError?: string; // why the last email didn't go out
+  createdAt: string;
+}
+
+/** Every active doctor, including those away today, for the availability
+ *  board. (`doctors` above leaves out the away ones — it is the roster
+ *  patients can be assigned to.) */
+export interface DoctorRosterEntry {
+  id: ID;
+  name: string;
+  branchId?: ID;
+  away: boolean; // approved leave or excuse right now
+}
+
 export interface ClinicData {
   doctors: Doctor[];
+  doctorRoster: DoctorRosterEntry[];
+  /** Appointments from the last 30 days onwards. */
+  appointments: Appointment[];
   patients: Patient[];
   visits: Visit[];
   orders: Order[];

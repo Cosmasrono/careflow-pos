@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { settleFromCallback } from "@/lib/server/subscription";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,12 +40,17 @@ export async function POST(req: Request) {
         },
       });
 
-      if (tx) {
-        const success =
-          body.status === true ||
-          cb?.ResultCode === 0 ||
-          cb?.Status?.toLowerCase() === "success";
+      const success =
+        body.status === true ||
+        cb?.ResultCode === 0 ||
+        cb?.Status?.toLowerCase() === "success";
 
+      // Not a till payment: it may be a clinic paying its subscription.
+      if (!tx) {
+        await settleFromCallback({ externalReference, checkoutRequestId });
+      }
+
+      if (tx) {
         await prisma.mpesaTransaction.update({
           where: { checkoutRequestId: tx.checkoutRequestId },
           data: {

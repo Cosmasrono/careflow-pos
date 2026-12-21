@@ -91,7 +91,7 @@ export async function computeBranchOverview(fromMs: number, to: number): Promise
       select: { branchId: true, status: true, cashShortageOverage: true },
     }),
     prisma.user.findMany({
-      where: { active: true, role: { not: "admin" } },
+      where: { active: true, role: { notIn: ["admin", "developer"] } },
       select: { branchId: true },
     }),
   ]);

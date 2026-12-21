@@ -2,8 +2,9 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { verifyPassword } from "@/lib/auth/password";
 import { signSession, SESSION_COOKIE, SESSION_MAX_AGE } from "@/lib/auth/jwt";
-import type { Role } from "@/lib/auth/roles";
-import { developerLogin, lockMessageFor, systemLock } from "@/lib/server/developer";
+import { ROLES, type Role } from "@/lib/auth/roles";
+import { isDeveloperIdentity, lockAppliesTo, lockMessageFor, systemLock } from "@/lib/server/developer";
+import { developerLogin } from "@/lib/server/accounts";
 
 export const runtime = "nodejs";
 
@@ -18,13 +19,23 @@ export async function POST(req: Request) {
       .toLowerCase();
     const password = body.password;
 
-    // The developer's support account comes from .env, not the database, and
-    // always gets in — it's the one that can unlock a locked system.
+    // The one developer account (signed up and confirmed by email) always
+    // gets in — it's the one that can unlock a locked system.
     const developer = identifier
       ? await developerLogin(identifier, String(password ?? ""))
       : null;
+    if (developer === "pending") {
+      return NextResponse.json(
+        { error: "Confirm your developer account first: open the link we emailed you." },
+        { status: 403 },
+      );
+    }
     if (developer) {
       return withSession(await signSession(developer), developer.name, developer.role);
+    }
+    // The developer's email/username never falls through to a staff account.
+    if (isDeveloperIdentity(identifier)) {
+      return NextResponse.json({ error: "Invalid username or password" }, { status: 401 });
     }
 
     // Guarded: a blank identifier would otherwise match the email-less users
@@ -38,6 +49,10 @@ export async function POST(req: Request) {
     const ok =
       user &&
       user.active &&
+      // Only clinic roles sign in from the database — never "developer",
+      // and never an account that somehow carries the developer's email.
+      (ROLES as string[]).includes(user.role) &&
+      !isDeveloperIdentity(user.email) &&
       (await verifyPassword(String(password ?? ""), user.passwordHash));
 
     if (!ok || !user) {
@@ -47,9 +62,10 @@ export async function POST(req: Request) {
       );
     }
 
-    // While the developer has locked the system, no clinic account gets in.
+    // While the system is locked, no clinic account gets in — except admins
+    // when it is the subscription that ran out, so they can renew it.
     const lock = await systemLock();
-    if (lock.locked) {
+    if (lockAppliesTo(lock, user.role)) {
       return NextResponse.json({ error: lockMessageFor(lock) }, { status: 423 });
     }
 

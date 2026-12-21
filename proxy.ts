@@ -16,8 +16,12 @@ export async function proxy(req: NextRequest) {
     pathname === "/" ||
     pathname === "/forgot-password" ||
     pathname === "/reset-password" ||
+    // The developer's one-time sign-up (confirmed by an emailed link).
+    pathname === "/developer-signup" ||
     pathname.startsWith("/api/auth") ||
-    pathname === "/api/mpesa/callback"
+    pathname === "/api/mpesa/callback" ||
+    // Amani's reminder-call results: checked by their signature in the route itself.
+    pathname === "/api/integrations/amani"
   ) {
     return NextResponse.next();
   }

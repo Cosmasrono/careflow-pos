@@ -41,7 +41,17 @@ export default function LoginPage() {
   );
 }
 
+/** After the developer opens their confirmation link, /login?developer=… */
+function developerNotice(): { ok: boolean; text: string } | null {
+  if (typeof window === "undefined") return null;
+  const v = new URLSearchParams(window.location.search).get("developer");
+  if (v === "confirmed") return { ok: true, text: "Developer account confirmed. Sign in with your email and password." };
+  if (v === "invalid") return { ok: false, text: "That confirmation link is invalid or has expired. Sign up again to get a new one." };
+  return null;
+}
+
 function LoginForm() {
+  const [notice] = useState(developerNotice);
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +94,15 @@ function LoginForm() {
       <p className="mb-5 text-sm text-zinc-500">
         Enter the username or email and password your administrator gave you.
       </p>
+      {notice && (
+        <p
+          className={
+            "mb-4 rounded-lg p-3 text-sm " + (notice.ok ? "bg-emerald-50 text-emerald-800" : "bg-red-50 text-red-700")
+          }
+        >
+          {notice.text}
+        </p>
+      )}
       <form onSubmit={submit} className="flex flex-col gap-4">
         <Field label="Email or username">
           <input
@@ -120,6 +139,9 @@ function LoginForm() {
           {busy && <Spinner />}
           {busy ? "Signing in…" : "Sign in"}
         </Button>
+        <a href="/developer-signup" className="self-center text-xs text-zinc-400 hover:text-teal-700 hover:underline">
+          System provider? Developer sign-up
+        </a>
       </form>
     </>
   );

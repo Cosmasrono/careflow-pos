@@ -23,6 +23,7 @@ interface StaffUser {
   role: Role;
   active: boolean;
   branchId: string | null; // null = every branch (admins) / main (others)
+  superAdmin: boolean;
 }
 
 const emptyForm = {
@@ -39,11 +40,15 @@ type UsersApiResponse = {
   warning?: string;
 };
 
+/** Who is looking: the superadmin manages admins and deletes accounts. */
+type Me = { id: string; superAdmin: boolean };
+
 export default function UsersPage() {
   const { branches } = useClinic();
   const openBranches = branches.filter((b) => b.active);
   const branchName = (id: string | null) => branches.find((b) => b.id === id)?.name;
   const [users, setUsers] = useState<StaffUser[]>([]);
+  const [me, setMe] = useState<Me | null>(null);
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -54,7 +59,11 @@ export default function UsersPage() {
     let alive = true;
     (async () => {
       const res = await fetch("/api/users");
-      if (alive && res.ok) setUsers((await res.json()).users);
+      if (alive && res.ok) {
+        const body = (await res.json()) as { users: StaffUser[]; me?: Me };
+        setUsers(body.users);
+        setMe(body.me ?? null);
+      }
       if (alive) setLoading(false);
     })();
     return () => {
@@ -138,11 +147,22 @@ export default function UsersPage() {
     notify("success", "User deleted.");
   };
 
+  const isSuper = me?.superAdmin === true;
+  // Roles this viewer may hand out: only the superadmin makes admins.
+  const assignable = ROLES.filter((r) => r !== "admin" || isSuper);
+  /** May this viewer change this account at all? */
+  const canManage = (u: StaffUser) =>
+    u.superAdmin ? u.id === me?.id : u.role !== "admin" || isSuper;
+
   return (
     <div>
       <PageHeader
         title="Users"
-        subtitle="Create staff accounts and assign roles. Only admins see this page."
+        subtitle={
+          isSuper
+            ? "You are the superadmin: you create staff and admins, and only you can delete accounts."
+            : "Create staff accounts and assign roles. The superadmin manages admins and deletes accounts."
+        }
       />
 
       <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
@@ -174,29 +194,42 @@ export default function UsersPage() {
                 <tbody>
                   {users.map((u) => (
                     <tr key={u.id} className="border-t border-zinc-100">
-                      <td className="px-4 py-2 font-medium">{u.name}</td>
+                      <td className="px-4 py-2 font-medium">
+                        {u.name}
+                        {u.superAdmin && (
+                          <span className="ml-2 rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-teal-800">
+                            Superadmin
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-2 font-mono text-xs">
                         {u.username}
                       </td>
                       <td className="px-4 py-2">
-                        <button
-                          type="button"
-                          onClick={() => editEmail(u)}
-                          className="text-left text-xs text-teal-700 hover:underline"
-                          title="Edit email"
-                        >
-                          {u.email ?? <span className="text-zinc-400">Set email</span>}
-                        </button>
+                        {canManage(u) ? (
+                          <button
+                            type="button"
+                            onClick={() => editEmail(u)}
+                            className="text-left text-xs text-teal-700 hover:underline"
+                            title="Edit email"
+                          >
+                            {u.email ?? <span className="text-zinc-400">Set email</span>}
+                          </button>
+                        ) : (
+                          <span className="text-xs text-zinc-600">{u.email ?? "—"}</span>
+                        )}
                       </td>
                       <td className="px-4 py-2">
                         <select
                           className={`${inputClass} h-8`}
                           value={u.role}
+                          disabled={u.superAdmin || !canManage(u)}
+                          title={u.superAdmin ? "The superadmin is always an admin" : undefined}
                           onChange={(e) =>
                             patch(u.id, { role: e.target.value as Role })
                           }
                         >
-                          {ROLES.map((r) => (
+                          {(canManage(u) && !u.superAdmin ? assignable : ROLES).map((r) => (
                             <option key={r} value={r}>
                               {ROLE_LABELS[r]}
                             </option>
@@ -208,6 +241,7 @@ export default function UsersPage() {
                         <select
                           className={`${inputClass} h-8`}
                           value={u.branchId ?? ""}
+                          disabled={!canManage(u)}
                           aria-label={`Branch for ${u.name}`}
                           onChange={(e) =>
                             patch(u.id, { branchId: e.target.value } as Partial<StaffUser>)
@@ -243,27 +277,33 @@ export default function UsersPage() {
                       </td>
                       <td className="px-4 py-2 text-right">
                         <div className="flex justify-end gap-1">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => resetPassword(u.id)}
-                          >
-                            Reset pw
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant={u.active ? "ghost" : "secondary"}
-                            onClick={() => patch(u.id, { active: !u.active })}
-                          >
-                            {u.active ? "Disable" : "Enable"}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => setUserToDelete(u)}
-                          >
-                            Delete
-                          </Button>
+                          {canManage(u) && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => resetPassword(u.id)}
+                            >
+                              Reset pw
+                            </Button>
+                          )}
+                          {canManage(u) && !u.superAdmin && (
+                            <Button
+                              size="sm"
+                              variant={u.active ? "ghost" : "secondary"}
+                              onClick={() => patch(u.id, { active: !u.active })}
+                            >
+                              {u.active ? "Disable" : "Enable"}
+                            </Button>
+                          )}
+                          {isSuper && !u.superAdmin && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setUserToDelete(u)}
+                            >
+                              Delete
+                            </Button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -313,7 +353,7 @@ export default function UsersPage() {
                 value={form.role}
                 onChange={set("role")}
               >
-                {ROLES.map((r) => (
+                {assignable.map((r) => (
                   <option key={r} value={r}>
                     {ROLE_LABELS[r]}
                   </option>

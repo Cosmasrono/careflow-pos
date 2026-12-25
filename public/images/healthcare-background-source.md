@@ -10,4 +10,4 @@
 
 Pexels permits free use on websites and in product marketing, including modification; attribution is appreciated but not required. This is a free stock-photo license, not an open-source software license.
 
-The source image is downloaded at 2000 pixels wide. The page applies responsive cropping and a green overlay in CSS. The photograph is decorative and does not imply endorsement of CarePharm.
+The source image is downloaded at 2000 pixels wide. The page applies responsive cropping and a green overlay in CSS. The photograph is decorative and does not imply endorsement of CarePharm Clinic.

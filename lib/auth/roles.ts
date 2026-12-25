@@ -308,14 +308,14 @@ export function navForRole(role: Role): NavItem[] {
 
 // --- grouping ---------------------------------------------------------------
 // The sidebar shows one entry per section; the pages inside a section are
-// reached by a tab bar at the top of the page (rendered by AppShell). NAV above
+// listed in a dropdown under that entry (rendered by AppShell). NAV above
 // stays the flat source of truth for access control — this only groups it.
 
 export interface NavSection {
   key: string;
   label: string;
   icon: string;
-  /** Visible pages in tab order. Never empty. */
+  /** Visible pages in menu order. Never empty. */
   items: NavItem[];
 }
 
@@ -390,7 +390,7 @@ export function sectionsForRole(role: Role): NavSection[] {
 }
 
 /** Which section a path belongs to — drives sidebar highlighting and which
- *  tab bar the page shows. */
+ *  dropdown starts open. */
 export function sectionForPath(
   sections: NavSection[],
   pathname: string,

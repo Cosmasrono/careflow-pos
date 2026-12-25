@@ -7,7 +7,6 @@ import { cn } from "./ui";
 import { useSession } from "./SessionProvider";
 import {
   ROLE_LABELS,
-  sectionForPath,
   sectionsForRole,
   type NavSection,
 } from "@/lib/auth/roles";
@@ -15,7 +14,7 @@ import { RouteLoadingOverlay } from "./PageLoadGate";
 import { AiAssistant } from "./AiAssistant";
 import { BrandLogo } from "./BrandLogo";
 import { BranchSwitcher } from "./BranchSwitcher";
-import { MenuIcon, XIcon, LayoutDashboard, Store, Sparkles, Hospital, Users, Wallet, Settings, CalendarDays, Stethoscope, FlaskConical, Pill, Package, ArrowLeftRight, Building2, ChartNoAxesCombined, ClipboardList, UserPlus, ShieldCheck, ScrollText, ReceiptText, UserRound, type LucideIcon } from "lucide-react";
+import { MenuIcon, XIcon, LayoutDashboard, Store, Sparkles, Hospital, Users, Wallet, Settings, CalendarDays, Stethoscope, FlaskConical, Pill, Package, ArrowLeftRight, Building2, ChartNoAxesCombined, ClipboardList, UserPlus, ShieldCheck, ScrollText, ReceiptText, UserRound, ChevronDown, type LucideIcon } from "lucide-react";
 
 const NAV_ICONS: Record<string, LucideIcon> = {
   developer: ShieldCheck, "/developer": ShieldCheck,
@@ -34,15 +33,6 @@ const NAV_ICONS: Record<string, LucideIcon> = {
 function NavIcon({ name }: { name: string }) {
   const Icon = NAV_ICONS[name] ?? ClipboardList;
   return <Icon aria-hidden="true" className="size-[18px] shrink-0" strokeWidth={1.8} />;
-}
-
-/** A section holding a single page is shown as that page — "Reception" reads
- *  better than "Stations" for staff who only ever see the one station. */
-function sectionFace(section: NavSection): { label: string; icon: string } {
-  const only = section.items.length === 1 ? section.items[0] : null;
-  return only
-    ? { label: only.label, icon: only.icon }
-    : { label: section.label, icon: section.icon };
 }
 
 function BrandMark({ size = "md" }: { size?: "sm" | "md" }) {
@@ -94,7 +84,6 @@ export function AppShell({ children }: { children: ReactNode }) {
   }
 
   const sections = sectionsForRole(session.role);
-  const current = sectionForPath(sections, pathname);
 
   // Push inside a transition so `navigating` stays true exactly as long as
   // the next route takes to render — that drives the loading overlay.
@@ -123,38 +112,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           <BrandMark />
           <div>
             <p className="font-display text-base font-semibold leading-tight text-white">
-              Afya Point Medical Centre
+              CarePharm Clinic
             </p>
             <p className="text-xs text-teal-300/80">Clinic Management</p>
           </div>
         </div>
         <BranchSwitcher className="mb-3" />
         <nav className="flex flex-1 flex-col gap-1">
-          {sections.map((section) => {
-            const active = current?.key === section.key;
-            // A section link lands on its first page; the tab bar takes over
-            // from there.
-            const href = section.items[0].href;
-            const face = sectionFace(section);
-            return (
-              <Link
-                key={section.key}
-                href={href}
-                onClick={(e) => navigate(e, href)}
-                aria-current={active ? "page" : undefined}
-                className={cn(
-                  "flex min-h-11 items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition-colors",
-                  section.key === "developer" && "mt-auto",
-                  active
-                    ? "bg-white/10 text-white shadow-inner shadow-white/5 ring-1 ring-inset ring-white/10"
-                    : "text-teal-200/75 hover:bg-white/5 hover:text-white",
-                )}
-              >
-                <NavIcon name={section.items.length === 1 ? href : section.key} />
-                {face.label}
-              </Link>
-            );
-          })}
+          {sections.map((section) => (
+            <SectionEntry
+              key={section.key}
+              section={section}
+              pathname={pathname}
+              onNavigate={navigate}
+            />
+          ))}
         </nav>
 
         <UserBox
@@ -169,7 +141,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <header className="flex items-center justify-between bg-teal-950 px-4 py-2.5 text-white md:hidden print:!hidden">
           <div className="flex items-center gap-2">
             <BrandMark size="sm" />
-            <span className="font-display font-semibold">Afya Point Medical Centre</span>
+            <span className="font-display font-semibold">CarePharm Clinic</span>
           </div>
           <button
             type="button"
@@ -184,13 +156,6 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         <main id="workspace-content" tabIndex={-1} aria-busy={navigating} className="relative min-w-0 flex-1">
           <div className="relative mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-6 lg:p-8">
-            {current && (
-              <SectionTabs
-                section={current}
-                pathname={pathname}
-                onNavigate={navigate}
-              />
-            )}
             {children}
           </div>
         </main>
@@ -229,27 +194,14 @@ export function AppShell({ children }: { children: ReactNode }) {
 
             <BranchSwitcher className="mt-4" />
             <nav className="mt-4 flex flex-1 flex-col gap-2 overflow-y-auto">
-              {sections.map((section) => {
-                const active = current?.key === section.key;
-                const href = section.items[0].href;
-                const face = sectionFace(section);
-                return (
-                  <Link
-                    key={section.key}
-                    href={href}
-                    onClick={(e) => navigate(e, href)}
-                    aria-current={active ? "page" : undefined}
-                    className={cn(
-                      "flex min-h-12 items-center gap-3 rounded-xl px-4 text-sm font-medium",
-                      section.key === "developer" && "mt-auto",
-                      active ? "bg-white/15 text-white" : "text-teal-100 hover:bg-white/10",
-                    )}
-                  >
-                    <NavIcon name={section.items.length === 1 ? href : section.key} />
-                    {face.label}
-                  </Link>
-                );
-              })}
+              {sections.map((section) => (
+                <SectionEntry
+                  key={section.key}
+                  section={section}
+                  pathname={pathname}
+                  onNavigate={navigate}
+                />
+              ))}
             </nav>
 
             <Link
@@ -276,10 +228,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   );
 }
 
-/** In-page navigation for the section the user is in. Replaces the long flat
- *  sidebar: the sidebar picks the section, these tabs pick the page. Sections
- *  holding a single page (Dashboard, Activity) render nothing. */
-function SectionTabs({
+/** One sidebar entry. A section with a single page is a plain link; one with
+ *  several is a dropdown listing its pages. The section holding the current
+ *  page starts open. */
+function SectionEntry({
   section,
   pathname,
   onNavigate,
@@ -288,32 +240,66 @@ function SectionTabs({
   pathname: string;
   onNavigate: (e: React.MouseEvent<HTMLAnchorElement>, href: string) => void;
 }) {
-  if (section.items.length < 2) return null;
+  const matches = (href: string) =>
+    pathname === href || pathname.startsWith(href + "/");
+  const active = section.items.some((item) => matches(item.href));
+  // null = not clicked yet, so follow the current page.
+  const [toggled, setToggled] = useState<boolean | null>(null);
+  const open = toggled ?? active;
+
+  const row =
+    "flex min-h-11 w-full shrink-0 items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium transition-colors";
+  const idle = "text-teal-200/75 hover:bg-white/5 hover:text-white";
+  const selected =
+    "bg-white/10 text-white shadow-inner shadow-white/5 ring-1 ring-inset ring-white/10";
+
+  if (section.items.length === 1) {
+    const [only] = section.items;
+    return (
+      <Link
+        href={only.href}
+        onClick={(e) => onNavigate(e, only.href)}
+        aria-current={active ? "page" : undefined}
+        className={cn(row, section.key === "developer" && "mt-auto", active ? selected : idle)}
+      >
+        <NavIcon name={only.href} />
+        {only.label}
+      </Link>
+    );
+  }
 
   return (
-    <nav aria-label="Section navigation" className="mb-7 flex gap-1 overflow-x-auto border-b border-zinc-200 pb-3 print:hidden">
-      {section.items.map((item) => {
-        const active =
-          pathname === item.href || pathname.startsWith(item.href + "/");
-        return (
-          <Link
-            key={item.href}
-            href={item.href}
-            onClick={(e) => onNavigate(e, item.href)}
-            aria-current={active ? "page" : undefined}
-            className={cn(
-              "flex min-h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium transition-colors",
-              active
-                ? "bg-teal-700 text-white shadow-sm"
-                : "text-teal-900/65 hover:bg-teal-900/5 hover:text-teal-900",
-            )}
-          >
-            <NavIcon name={item.href} />
-            {item.label}
-          </Link>
-        );
-      })}
-    </nav>
+    <div className="shrink-0">
+      <button
+        type="button"
+        onClick={() => setToggled(!open)}
+        aria-expanded={open}
+        className={cn(row, active ? "text-white" : idle)}
+      >
+        <NavIcon name={section.key} />
+        <span className="flex-1">{section.label}</span>
+        <ChevronDown
+          aria-hidden="true"
+          className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")}
+        />
+      </button>
+      {open && (
+        <div className="ml-5 mt-1 flex flex-col gap-1 border-l border-white/10 pl-2">
+          {section.items.map((item) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              onClick={(e) => onNavigate(e, item.href)}
+              aria-current={matches(item.href) ? "page" : undefined}
+              className={cn(row, "min-h-10", matches(item.href) ? selected : idle)}
+            >
+              <NavIcon name={item.href} />
+              {item.label}
+            </Link>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 

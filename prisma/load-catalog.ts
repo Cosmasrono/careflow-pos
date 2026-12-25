@@ -6,8 +6,12 @@
 //   pnpm exec tsx prisma/load-catalog.ts --db <database name> --csv <file> [--apply]
 //
 // --db     the database to fill, on the same cluster as DATABASE_URL in .env.
-//          Must differ from .env's own database, and must be empty.
-// --csv    medicines, in the careflow-import format: name, price, costPrice,
+//          Must be empty, and differ from .env's own database unless
+//          --existing is given.
+// --existing  add the catalogue to a database already in use (.env's own
+//          included). Its other records are left alone; it must have no
+//          medicines or services yet.
+// --csv    medicines, in the carepharm-import format: name, price, costPrice,
 //          strength, dosageForm, requiresPrescription (other columns ignored).
 //          Stock is always loaded as 0.
 // --apply  actually write. Without it, only reports what it would load.
@@ -118,12 +122,13 @@ async function main() {
   const db = arg("db");
   const csv = arg("csv");
   const apply = process.argv.includes("--apply");
+  const existing = process.argv.includes("--existing");
   const base = process.env.DATABASE_URL;
   if (!db || !csv) throw new Error("Usage: --db <database name> --csv <file> [--apply]");
   if (!base) throw new Error("DATABASE_URL is not set (run with --env-file=.env).");
   if (!/^[A-Za-z0-9_-]{1,60}$/.test(db)) throw new Error("Database name: letters, digits, _ and - only.");
-  if (db === databaseOf(base)) {
-    throw new Error(`"${db}" is the database in .env — pick a new name for the live site.`);
+  if (db === databaseOf(base) && !existing) {
+    throw new Error(`"${db}" is the database in .env — pick a new name, or pass --existing to add the catalogue to it.`);
   }
 
   const { medicines, skipped } = readMedicines(csv);
@@ -143,7 +148,7 @@ async function main() {
 
   const prisma = new PrismaClient({ datasources: { db: { url: withDatabase(base, db) } } });
   try {
-    // Fresh databases only: never mix the catalogue into a working clinic.
+    // Never load over a catalogue; other records only with --existing.
     const counts = {
       users: await prisma.user.count(),
       patients: await prisma.patient.count(),
@@ -152,7 +157,9 @@ async function main() {
       services: await prisma.serviceItem.count(),
       payments: await prisma.subscriptionPayment.count(),
     };
-    const used = Object.entries(counts).filter(([, n]) => n > 0);
+    const used = Object.entries(counts).filter(
+      ([k, n]) => n > 0 && (!existing || k === "medicines" || k === "services"),
+    );
     if (used.length) {
       throw new Error(`"${db}" isn't empty (${used.map(([k, n]) => `${n} ${k}`).join(", ")}). Nothing written.`);
     }

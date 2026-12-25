@@ -26,7 +26,7 @@ const fraunces = Fraunces({
 });
 
 export const metadata: Metadata = {
-  title: "Afya Point Medical Centre — Clinic Management",
+  title: "CarePharm Clinic — Clinic Management",
   description: "Patient flow from reception to pharmacy",
 };
 

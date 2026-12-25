@@ -35,7 +35,12 @@ export const SERVICES: {
     orderType: "lab",
     category: "microbiology",
     price: 300,
-    parameters: [{ name: "Result", unit: "" }], // positive / negative
+    parameters: [
+      { name: "P. falciparum antigen (HRP2)", unit: "" },
+      { name: "Pan-species antigen (pLDH)", unit: "" },
+      { name: "Control line", unit: "" },
+      { name: "Result", unit: "" },
+    ],
   },
   {
     name: "Malaria microscopy (BS)",
@@ -44,6 +49,9 @@ export const SERVICES: {
     price: 350,
     parameters: [
       { name: "Parasites seen", unit: "" },
+      { name: "Species", unit: "" },
+      { name: "Parasite stage", unit: "" },
+      { name: "Gametocytes", unit: "" },
       { name: "Parasite density", unit: "/µL" },
     ],
   },
@@ -54,10 +62,21 @@ export const SERVICES: {
     price: 300,
     parameters: [
       { name: "Colour", unit: "" },
+      { name: "Appearance", unit: "" },
+      { name: "pH", unit: "" },
+      { name: "Specific gravity", unit: "" },
       { name: "Protein", unit: "" },
       { name: "Glucose", unit: "" },
+      { name: "Ketones", unit: "" },
+      { name: "Blood", unit: "" },
+      { name: "Bilirubin", unit: "" },
+      { name: "Nitrites", unit: "" },
       { name: "Leucocytes", unit: "/hpf" },
       { name: "Pus cells", unit: "/hpf" },
+      { name: "Red cells", unit: "/hpf" },
+      { name: "Epithelial cells", unit: "/hpf" },
+      { name: "Casts", unit: "" },
+      { name: "Crystals", unit: "" },
     ],
   },
   {
@@ -96,7 +115,11 @@ export const SERVICES: {
     orderType: "lab",
     category: "serology",
     price: 0, // free under the national programme
-    parameters: [{ name: "Result", unit: "" }],
+    parameters: [
+      { name: "Screening result", unit: "" },
+      { name: "Confirmatory result", unit: "" },
+      { name: "Final result", unit: "" },
+    ],
   },
   {
     name: "Widal test",

@@ -1,7 +1,7 @@
 import Image from "next/image";
 import { cn } from "./ui";
 
-/** Afya Point Medical Centre badge (public/images/afyapoint-logo.png).
+/** CarePharm Clinic badge (public/images/carepharm-logo.svg).
  *  Decorative: every place it appears already shows the clinic name. */
 export function BrandLogo({
   className,
@@ -14,7 +14,7 @@ export function BrandLogo({
 
   return (
     <Image
-      src="/images/afyapoint-logo.png"
+      src="/images/carepharm-logo.svg"
       alt=""
       aria-hidden="true"
       width={376}

@@ -1,4 +1,4 @@
-// Amani, the voice assistant (the CarePham voice desk), places reminder calls for our appointments.
+// Amani, the voice assistant (the CarePharm voice desk), places reminder calls for our appointments.
 //
 // Out: every booked / moved / cancelled appointment is copied to Amani's API, keyed by our
 //      appointment id (`external_id`), so Amani can call the patient before the visit.

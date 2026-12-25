@@ -432,7 +432,7 @@ function ConsultPanel({ visitId }: { visitId: string }) {
                     Result: {o.result}
                   </p>
                 )}
-                {o.report && (
+                {o.report && !orders.slice(orders.indexOf(o) + 1).some((later) => later.report === o.report) && (
                   <div className="mt-2 rounded border-l-4 border-teal-500 bg-teal-50 p-2 text-xs text-teal-950">
                     <p className="font-semibold uppercase tracking-wide text-teal-700">
                       Lab report

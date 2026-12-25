@@ -157,7 +157,7 @@ function PatientHistory({ patientId }: { patientId: string }) {
                         {o.type === "prescription"
                           ? (o.meds ?? []).map((m) => m.name).join(", ") || "—"
                           : `${o.title}${o.result ? ` — ${o.result}` : ""}`}
-                        {o.report && (
+                        {o.report && !orders.slice(orders.indexOf(o) + 1).some((later) => later.report === o.report) && (
                           <p className="mt-0.5 whitespace-pre-wrap text-zinc-500">
                             Lab report{o.reportedBy ? ` (${o.reportedBy})` : ""}: {o.report}
                           </p>

@@ -178,7 +178,7 @@ export default function MedicinesPage() {
       ].join(",");
     });
     const csvContent = [headers.join(","), ...rows].join("\n");
-    downloadCsv(`careflow-pharmacy-catalog-${new Date().toISOString().split("T")[0]}.csv`, csvContent);
+    downloadCsv(`carepharm-clinic-pharmacy-catalog-${new Date().toISOString().split("T")[0]}.csv`, csvContent);
   };
 
   return (
@@ -853,8 +853,8 @@ function EditSingleMedicineModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-teal-950/60 backdrop-blur-xs animate-in fade-in">
-      <div className="relative w-full max-w-lg overflow-hidden rounded-2xl bg-white shadow-2xl border border-teal-950/15">
-        <div className="flex items-center justify-between border-b border-zinc-200 bg-teal-950 px-6 py-4 text-white">
+      <div className="relative flex max-h-full w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-white shadow-2xl border border-teal-950/15">
+        <div className="flex shrink-0 items-center justify-between border-b border-zinc-200 bg-teal-950 px-6 py-4 text-white">
           <div className="flex items-center gap-2.5">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-800 text-teal-100">
               <Edit3Icon className="size-4" />
@@ -869,7 +869,7 @@ function EditSingleMedicineModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs">
+        <form onSubmit={handleSubmit} className="min-h-0 overflow-y-auto p-6 space-y-4 text-xs">
           <Field label="Generic / Brand Name">
             <input
               className={cn(inputClass, "h-9 text-xs")}
@@ -1032,7 +1032,7 @@ function EditSingleMedicineModal({
             <p className="rounded-xl bg-red-50 p-3 text-xs font-medium text-red-700">{error}</p>
           )}
 
-          <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-zinc-100">
+          <div className="sticky -bottom-6 -mx-6 -mb-6 flex items-center justify-end gap-2.5 border-t border-zinc-100 bg-white px-6 py-3">
             <Button variant="ghost" size="sm" type="button" onClick={onClose} className="rounded-xl text-xs">
               Cancel
             </Button>
@@ -1245,7 +1245,7 @@ function ImportGoodsModal({
       "Salbutamol,100mcg,inhaler,350.00,550.00,30",
       "Hydrocortisone,1%,cream,80.00,150.00,40",
     ];
-    downloadCsv("careflow-goods-import-template.csv", [headers, ...sampleRows].join("\n"));
+    downloadCsv("carepharm-clinic-goods-import-template.csv", [headers, ...sampleRows].join("\n"));
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {

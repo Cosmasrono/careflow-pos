@@ -4,6 +4,8 @@
 // and the walk-in counter (an over-the-counter sale).
 
 import { PrinterIcon } from "lucide-react";
+import { BrandLogo } from "@/components/BrandLogo";
+import { useSession } from "@/components/SessionProvider";
 import { Button, Card } from "@/components/ui";
 import type { Medicine, PaymentMethod, PaymentPart } from "@/lib/types";
 
@@ -42,6 +44,7 @@ export function ReceiptCard({
   receipt: Receipt;
   onDismiss: () => void;
 }) {
+  const session = useSession();
   const labelOf = (method: PaymentMethod) =>
     METHODS.find((m) => m.key === method)?.label ?? method;
   const methodLabel = receipt.parts?.length
@@ -53,19 +56,21 @@ export function ReceiptCard({
     <div id="payment-receipt">
       <Card className="mb-6 border-teal-300 bg-teal-50/50">
         <div className="flex items-start justify-between">
-          <div>
-            <p className="hidden text-center text-lg font-bold text-zinc-900 print:block">
-              Afya Point Medical Centre
-            </p>
+          <div className="flex-1">
+            <div className="hidden flex-col items-center gap-1 print:flex">
+              <BrandLogo size="lg" className="h-16 w-16" />
+              <p className="text-lg font-bold text-zinc-900">CarePharm Clinic</p>
+            </div>
             <h2 className="text-sm font-semibold text-teal-900 print:mt-2 print:text-zinc-900">
               {receipt.walkIn ? "Payment received — walk-in sale" : "Payment received — visit closed"}
             </h2>
             <p className="mt-1 text-xs text-teal-700">
               {receipt.patient}
               {receipt.mrn ? ` (${receipt.mrn})` : ""} ·{" "}
-              {receipt.at.toLocaleTimeString()} · {methodLabel}
+              {receipt.at.toLocaleString("en-KE", { dateStyle: "medium", timeStyle: "short" })} · {methodLabel}
               {!receipt.parts?.length && receipt.reference ? ` · ${receipt.reference}` : ""}
             </p>
+            {session && <p className="mt-0.5 text-xs text-teal-700">Served by: {session.name}</p>}
           </div>
           <div className="flex gap-2 print:hidden">
             <Button size="sm" variant="secondary" onClick={() => window.print()}>
@@ -81,7 +86,7 @@ export function ReceiptCard({
           {receipt.items.map((item, i) => (
             <li key={i} className="flex justify-between">
               <span>
-                {item.name} × {item.quantity}
+                {item.name} · {item.quantity} × {money(item.unitPrice)}
               </span>
               <span>{money(item.quantity * item.unitPrice)}</span>
             </li>

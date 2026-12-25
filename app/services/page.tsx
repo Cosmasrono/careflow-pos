@@ -14,6 +14,19 @@ import {
 import { openServiceOrders, patientName } from "@/lib/selectors";
 import { useSession } from "@/components/SessionProvider";
 
+/** Which side of the normal range a value falls, if it is numeric. */
+function flagOf(p: LabParameter, value?: string): "low" | "high" | null {
+  const raw = value?.trim() ?? "";
+  const n = Number(raw);
+  if (raw === "" || !Number.isFinite(n)) return null;
+  if (p.refLow != null && n < p.refLow) return "low";
+  if (p.refHigh != null && n > p.refHigh) return "high";
+  return null;
+}
+
+/** What has been typed into each parameter box of one test. */
+type Values = Record<string, string>;
+
 type Filter = "all" | Exclude<OrderType, "prescription">;
 const FILTERS: { key: Filter; label: string }[] = [
   { key: "all", label: "All" },
@@ -35,6 +48,29 @@ export default function ServicesPage() {
     data,
     filter === "all" ? undefined : filter,
   );
+  // One row per patient, so one person's tests can't be mistaken for another's.
+  const groups = new Map<string, typeof items>();
+  for (const item of items) {
+    const key = item.patient?.id ?? item.order.visitId;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  const [viewing, setViewing] = useState<string | null>(null);
+  // Falls back to the list once the patient has nothing left here.
+  const selected = viewing ? groups.get(viewing) : undefined;
+
+  // Lab findings and the report live here, not in the cards: one report covers
+  // all of a patient's tests and is sent in one go.
+  const [findings, setFindings] = useState<Record<string, Values>>({});
+  const [reports, setReports] = useState<Record<string, string>>({});
+  // Labs report against the catalog's parameter panel; radiology and
+  // procedures report a free-text finding instead.
+  const parametersOf = (order: Order) =>
+    data.serviceCatalog.find((s) => s.id === order.serviceItemId)?.parameters ?? [];
+  const labOrders = (selected ?? [])
+    .filter((item) => item.order.type === "lab")
+    .map((item) => item.order);
 
   return (
     <div>
@@ -62,21 +98,74 @@ export default function ServicesPage() {
       {items.length === 0 ? (
         <EmptyState>No outstanding orders in this department.</EmptyState>
       ) : (
-        <div className="grid gap-3 sm:grid-cols-2">
-          {items.map(({ order, patient }) => (
-            <ResultCard
-              key={order.id}
-              order={order}
-              // Labs report against the catalog's parameter panel; radiology
-              // and procedures report a free-text finding.
-              parameters={
-                data.serviceCatalog.find((s) => s.id === order.serviceItemId)
-                  ?.parameters ?? []
-              }
-              patient={patientName(patient)}
+        <>
+          {selected ? (
+            <div className="mb-4 flex flex-wrap items-center gap-3">
+              <Button variant="secondary" onClick={() => setViewing(null)}>
+                ← All patients
+              </Button>
+              <p className="font-display text-lg font-semibold">
+                {patientName(selected[0].patient)}
+              </p>
+              <p className="text-sm text-zinc-500">{selected[0].patient?.mrn}</p>
+            </div>
+          ) : (
+            <Card>
+              <ul className="divide-y divide-zinc-100">
+                {[...groups].map(([id, orders]) => (
+                  <li key={id} className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
+                    <div className="min-w-0">
+                      <p className="font-medium">
+                        {patientName(orders[0].patient)}
+                        <span className="ml-2 text-xs font-normal text-zinc-500">{orders[0].patient?.mrn}</span>
+                      </p>
+                      <p className="text-sm text-zinc-600">
+                        {orders.length} {orders.length === 1 ? "test" : "tests"}: {orders.map((o) => o.order.title).join(", ")}
+                      </p>
+                    </div>
+                    <Button onClick={() => setViewing(id)} aria-label={`View tests for ${patientName(orders[0].patient)}`}>
+                      View
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+
+          {/* Every card stays mounted and only the chosen patient's are shown,
+              so half-typed results survive going back to the list. */}
+          <div className={selected ? "grid gap-3 sm:grid-cols-2" : "hidden"}>
+            {items.map(({ order, patient }) => (
+              <div key={order.id} className={(patient?.id ?? order.visitId) === viewing ? undefined : "hidden"}>
+                <ResultCard
+                  order={order}
+                  parameters={parametersOf(order)}
+                  patient={patientName(patient)}
+                  values={findings[order.id] ?? {}}
+                  onValue={(name, value) =>
+                    setFindings((all) => ({
+                      ...all,
+                      [order.id]: { ...all[order.id], [name]: value },
+                    }))
+                  }
+                />
+              </div>
+            ))}
+          </div>
+
+          {viewing && labOrders.length > 0 && (
+            <PatientReport
+              key={viewing}
+              tests={labOrders.map((order) => ({
+                order,
+                parameters: parametersOf(order),
+                values: findings[order.id] ?? {},
+              }))}
+              report={reports[viewing] ?? ""}
+              onReport={(text) => setReports((all) => ({ ...all, [viewing]: text }))}
             />
-          ))}
-        </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -86,16 +175,17 @@ function ResultCard({
   order,
   parameters,
   patient,
+  values,
+  onValue,
 }: {
   order: Order;
   parameters: LabParameter[];
   patient: string;
-}) {
   // Panel entry keyed by parameter name; free-text for everything else.
-  const [values, setValues] = useState<Record<string, string>>({});
+  values: Values;
+  onValue: (name: string, value: string) => void;
+}) {
   const [freeText, setFreeText] = useState("");
-  // Lab orders: the technician's written report to the doctor.
-  const [report, setReport] = useState("");
   const [busy, setBusy] = useState(false);
   const [reviewing, setReviewing] = useState(false);
 
@@ -108,37 +198,12 @@ function ResultCard({
     : freeText.trim()
       ? 1
       : 0;
-  const findingsFilled = panel
+  const filled = panel
     ? parameters.every((p) => values[p.name]?.trim())
-    : isLab || freeText.trim() !== "";
-  const filled = findingsFilled && (!isLab || report.trim() !== "");
+    : freeText.trim() !== "";
 
-  /** Which side of the normal range a value falls, if it is numeric. */
-  const flagOf = (p: LabParameter): "low" | "high" | null => {
-    const raw = values[p.name]?.trim() ?? "";
-    const n = Number(raw);
-    if (raw === "" || !Number.isFinite(n)) return null;
-    if (p.refLow != null && n < p.refLow) return "low";
-    if (p.refHigh != null && n > p.refHigh) return "high";
-    return null;
-  };
-
-  // A starting point for the report: every out-of-range value, which the
-  // technician then edits into their own words.
-  const draftReport = () => {
-    const abnormal = parameters
-      .map((p) => ({ p, flag: flagOf(p) }))
-      .filter((x) => x.flag)
-      .map(
-        ({ p, flag }) =>
-          `- ${p.name}: ${values[p.name]?.trim()} ${p.unit} (${flag}; normal ${p.refLow ?? "—"}–${p.refHigh ?? "—"})`,
-      );
-    const draft = abnormal.length
-      ? `Abnormal findings:\n${abnormal.join("\n")}\n\nComment: `
-      : "All measured values are within normal limits.\n\nComment: ";
-    setReport((r) => (r.trim() ? `${r.trimEnd()}\n\n${draft}` : draft));
-  };
-
+  // Radiology and procedures are filed one at a time; lab tests are sent
+  // together by PatientReport.
   const file = async () => {
     setBusy(true);
     const error = await completeServiceOrder(
@@ -149,13 +214,10 @@ function ResultCard({
               parameter: p.name,
               value: values[p.name]?.trim() ?? "",
             })),
-            // A non-lab panel can still carry an overall comment.
-            result: isLab ? undefined : freeText.trim() || undefined,
-            report: isLab ? report.trim() : undefined,
+            // A panel can still carry an overall comment.
+            result: freeText.trim() || undefined,
           }
-        : isLab
-          ? { report: report.trim() }
-          : { result: freeText },
+        : { result: freeText },
     );
     setBusy(false);
     if (error) setReviewing(false);
@@ -232,9 +294,7 @@ function ResultCard({
                 placeholder={isNumeric ? "Enter measured value" : "e.g. Positive, Negative or finding"}
                 value={value}
                 disabled={locked}
-                onChange={(e) =>
-                  setValues((v) => ({ ...v, [p.name]: e.target.value }))
-                }
+                onChange={(e) => onValue(p.name, e.target.value)}
               />
               {(low || high) && (
                 <p className="mt-1 text-xs font-medium text-red-700">
@@ -248,6 +308,9 @@ function ResultCard({
             <option value="Positive" />
             <option value="Normal" />
             <option value="Abnormal" />
+            <option value="Not seen" />
+            <option value="Not done" />
+            <option value="Not required" />
           </datalist>
           {!isLab && (
             <textarea
@@ -269,66 +332,26 @@ function ResultCard({
         />
       ))}
 
-      {!locked && !reviewing && isLab && (
-        <div className="mt-3">
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <label
-              htmlFor={`report-${order.id}`}
-              className="text-xs font-semibold uppercase tracking-wide text-teal-700"
-            >
-              {panel ? "Step 3" : "Step 2"} · Report to doctor
-            </label>
-            {panel && (
-              <button
-                type="button"
-                className="text-xs font-medium text-teal-700 hover:underline disabled:text-zinc-400 disabled:no-underline"
-                disabled={!findingsFilled}
-                onClick={draftReport}
-              >
-                Draft from findings
-              </button>
-            )}
-          </div>
-          <textarea
-            id={`report-${order.id}`}
-            className={`${inputClass} h-28 w-full py-2`}
-            placeholder={
-              panel
-                ? "Summarise the findings for the doctor: what is abnormal, what it suggests, sample quality, any repeat advised…"
-                : "Write your findings and interpretation for the doctor…"
-            }
-            value={report}
-            onChange={(e) => setReport(e.target.value)}
-          />
-        </div>
-      )}
-
-      {!locked && !reviewing && <Button
+      {!locked && !reviewing && !isLab && <Button
         className="mt-3 w-full"
         disabled={!filled}
         onClick={() => setReviewing(true)}
       >
-        {filled
-          ? isLab ? "Review report" : "Review findings"
-          : !findingsFilled
-            ? panel ? "Complete every result" : "Enter findings"
-            : "Write the report for the doctor"}
+        {filled ? "Review findings" : panel ? "Complete every result" : "Enter findings"}
       </Button>}
 
       {reviewing && (
         <div className="mt-3 rounded-xl border border-teal-200 bg-teal-50 p-3">
           <p className="text-xs font-semibold uppercase tracking-wide text-teal-700">
-            {isLab ? "Review & send to doctor" : "Step 3 · Review & return"}
+            Step 3 · Review & return
           </p>
           <p className="mt-1 text-sm text-teal-950">
-            {isLab
-              ? "Check the results and your report carefully. Sending files the report on the patient's record, and the patient returns to the doctor once every requested service is done."
-              : "Check these findings carefully. Confirming completes the order and returns the patient to the doctor when all requested services are done."}
+            Check these findings carefully. Confirming completes the order and returns the patient to the doctor when all requested services are done.
           </p>
           {panel && (
             <ul className="mt-3 space-y-1 text-sm">
               {parameters.map((p) => {
-                const flag = flagOf(p);
+                const flag = flagOf(p, values[p.name]);
                 return (
                   <li key={p.name} className="flex justify-between gap-3">
                     <span>{p.name}</span>
@@ -341,18 +364,145 @@ function ResultCard({
               })}
             </ul>
           )}
-          {!panel && !isLab && <p className="mt-3 rounded-lg bg-white p-3 text-sm">{freeText}</p>}
-          {freeText && panel && !isLab && <p className="mt-3 text-sm text-teal-900">Comment: {freeText}</p>}
-          {isLab && (
-            <div className="mt-3 rounded-lg bg-white p-3">
-              <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">Report to doctor</p>
-              <p className="mt-1 whitespace-pre-wrap text-sm">{report.trim()}</p>
-            </div>
-          )}
+          {!panel && <p className="mt-3 rounded-lg bg-white p-3 text-sm">{freeText}</p>}
+          {freeText && panel && <p className="mt-3 text-sm text-teal-900">Comment: {freeText}</p>}
           <div className="mt-4 flex gap-2">
             <Button variant="secondary" className="flex-1" disabled={busy} onClick={() => setReviewing(false)}>Back to edit</Button>
             <Button className="flex-1" disabled={busy} onClick={file}>
-              {busy ? "Sending…" : isLab ? "Send report to doctor" : "Confirm & return"}
+              {busy ? "Sending…" : "Confirm & return"}
+            </Button>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** The technician's one written report to the doctor, covering every lab test
+ *  this patient has waiting, sent with all their results at once. */
+function PatientReport({
+  tests,
+  report,
+  onReport,
+}: {
+  tests: { order: Order; parameters: LabParameter[]; values: Values }[];
+  report: string;
+  onReport: (text: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+
+  const notStarted = tests.some((t) => t.order.status === "requested");
+  const findingsFilled = tests.every((t) =>
+    t.parameters.every((p) => t.values[p.name]?.trim()),
+  );
+  const ready = !notStarted && findingsFilled;
+  const filled = ready && report.trim() !== "";
+
+  // A starting point for the report: every out-of-range value, which the
+  // technician then edits into their own words.
+  const draftReport = () => {
+    const abnormal = tests.flatMap((t) =>
+      t.parameters.flatMap((p) => {
+        const flag = flagOf(p, t.values[p.name]);
+        return flag
+          ? [`- ${t.order.title}, ${p.name}: ${t.values[p.name]?.trim()} ${p.unit} (${flag}; normal ${p.refLow ?? "—"}–${p.refHigh ?? "—"})`]
+          : [];
+      }),
+    );
+    const draft = abnormal.length
+      ? `Abnormal findings:\n${abnormal.join("\n")}\n\nComment: `
+      : "No measured value is outside its normal range.\n\nComment: ";
+    onReport(report.trim() ? `${report.trimEnd()}\n\n${draft}` : draft);
+  };
+
+  const send = async () => {
+    setBusy(true);
+    // Each test is filed with the same report; stop at the first refusal so
+    // whatever is left stays here to be sent again.
+    for (const { order, parameters, values } of tests) {
+      const error = await completeServiceOrder(order.id, {
+        results: parameters.length
+          ? parameters.map((p) => ({ parameter: p.name, value: values[p.name]?.trim() ?? "" }))
+          : undefined,
+        report: report.trim(),
+      });
+      if (error) {
+        setReviewing(false);
+        break;
+      }
+    }
+    setBusy(false);
+  };
+
+  return (
+    <Card className="mt-4">
+      <p className="text-xs font-semibold uppercase tracking-wide text-teal-700">
+        Report to doctor · {tests.length} {tests.length === 1 ? "test" : "tests"}
+      </p>
+      <p className="mt-1 text-sm text-zinc-600">{tests.map((t) => t.order.title).join(", ")}</p>
+
+      {!reviewing ? (
+        <>
+          <div className="mt-3 flex justify-end">
+            <button
+              type="button"
+              className="text-xs font-medium text-teal-700 hover:underline disabled:text-zinc-400 disabled:no-underline"
+              disabled={!ready}
+              onClick={draftReport}
+            >
+              Draft from findings
+            </button>
+          </div>
+          <textarea
+            aria-label="Report to doctor"
+            className={`${inputClass} mt-1 h-32 w-full py-2`}
+            placeholder="One report for all these tests: what is abnormal, what it suggests, sample quality, any repeat advised…"
+            value={report}
+            onChange={(e) => onReport(e.target.value)}
+          />
+          <Button className="mt-3 w-full" disabled={!filled} onClick={() => setReviewing(true)}>
+            {filled
+              ? "Review report"
+              : notStarted
+                ? "Receive & start every test first"
+                : !findingsFilled
+                  ? "Complete every result"
+                  : "Write the report for the doctor"}
+          </Button>
+        </>
+      ) : (
+        <div className="mt-3 rounded-xl border border-teal-200 bg-teal-50 p-3">
+          <p className="text-sm text-teal-950">
+            Check the results and your report carefully. Sending files all of them on the patient&apos;s record.
+          </p>
+          {tests.map(({ order, parameters, values }) => (
+            <div key={order.id} className="mt-3">
+              <p className="text-sm font-semibold">{order.title}</p>
+              <ul className="mt-1 space-y-1 text-sm">
+                {parameters.map((p) => {
+                  const flag = flagOf(p, values[p.name]);
+                  return (
+                    <li key={p.name} className="flex justify-between gap-3">
+                      <span>{p.name}</span>
+                      <strong className={flag ? "text-red-700" : undefined}>
+                        {values[p.name]} {p.unit}
+                        {flag ? ` (${flag})` : ""}
+                      </strong>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+          <div className="mt-3 rounded-lg bg-white p-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">Report to doctor</p>
+            <p className="mt-1 whitespace-pre-wrap text-sm">{report.trim()}</p>
+          </div>
+          <div className="mt-4 flex gap-2">
+            <Button variant="secondary" className="flex-1" disabled={busy} onClick={() => setReviewing(false)}>Back to edit</Button>
+            <Button className="flex-1" disabled={busy || !filled} onClick={send}>
+              {busy ? "Sending…" : "Send report to doctor"}
             </Button>
           </div>
         </div>

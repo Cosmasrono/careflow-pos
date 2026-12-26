@@ -6,7 +6,7 @@
 // expense counts against profit straight away.
 
 import { useEffect, useState } from "react";
-import { addExpense, receiveStock, useClinic } from "@/lib/store";
+import { addExpense, deleteExpense, receiveStock, useClinic } from "@/lib/store";
 import { fetchInventoryLog, type InventoryLog } from "@/components/InventoryEvents";
 import { useSession } from "@/components/SessionProvider";
 import { canView } from "@/lib/auth/roles";
@@ -228,7 +228,21 @@ export default function PurchasesAndExpensesPage() {
                   <td className="py-2.5 font-medium text-zinc-900">{r.what}</td>
                   <td className="py-2.5 text-xs text-zinc-600">{r.detail}</td>
                   <td className="py-2.5 text-right font-semibold tabular-nums">{r.amount === null ? "—" : money(r.amount)}</td>
-                  <td className="py-2.5 pl-4 pr-4 text-xs text-zinc-600">{r.by || "—"}</td>
+                  <td className="py-2.5 pl-4 pr-4 text-xs text-zinc-600">
+                    {r.by || "—"}
+                    {/* A delivery already changed stock, so only expenses can be removed. */}
+                    {r.kind === "expense" && (
+                      <button
+                        type="button"
+                        className="ml-3 font-medium text-red-700 underline"
+                        onClick={() => {
+                          if (confirm(`Delete the expense "${r.what}"?`)) void deleteExpense(r.id);
+                        }}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
               {rows.length === 0 && (

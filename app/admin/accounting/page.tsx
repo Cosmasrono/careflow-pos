@@ -1,22 +1,19 @@
 "use client";
 
-// The accountant's page, for admins: record the clinic's running expenses,
-// see the cost of medicines sold, and read the resulting profit & loss —
+// The accountant's page, for admins: see the cost of medicines sold, and read the resulting profit & loss —
 // all computed from the same /api/clinic dataset, filtered by period.
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import { PrinterIcon } from "lucide-react";
-import { addExpense, deleteExpense, useClinic } from "@/lib/store";
+import { useClinic } from "@/lib/store";
 import { paymentsOf } from "@/lib/selectors";
-import type { Expense, ExpenseCategory } from "@/lib/types";
+import type { ExpenseCategory } from "@/lib/types";
 import {
   Button,
   Card,
-  EmptyState,
-  Field,
   PageHeader,
   cn,
-  inputClass,
 } from "@/components/ui";
 
 const money = (n: number) =>
@@ -29,15 +26,6 @@ const CATEGORY_LABELS: Record<ExpenseCategory, string> = {
   supplies: "Supplies",
   equipment: "Equipment",
   other: "Other",
-};
-
-const CATEGORY_STYLE: Record<ExpenseCategory, string> = {
-  rent: "bg-indigo-50 text-indigo-800 ring-indigo-600/20",
-  salaries: "bg-sky-50 text-sky-800 ring-sky-600/20",
-  utilities: "bg-amber-50 text-amber-800 ring-amber-600/25",
-  supplies: "bg-purple-50 text-purple-800 ring-purple-600/20",
-  equipment: "bg-teal-50 text-teal-800 ring-teal-600/25",
-  other: "bg-zinc-100 text-zinc-600 ring-zinc-500/20",
 };
 
 type Period = "today" | "7d" | "month" | "30d" | "all";
@@ -59,14 +47,6 @@ function periodStart(period: Period): number {
   }
   const days = period === "7d" ? 7 : 30;
   return now.getTime() - days * 24 * 60 * 60 * 1000;
-}
-
-/** Today as "YYYY-MM-DD" for the date input's default. */
-function todayInput(): string {
-  const d = new Date();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
 export default function AccountingPage() {
@@ -246,7 +226,7 @@ export default function AccountingPage() {
             {report.byCategory.size === 0 ? (
               <p className="mt-3 text-sm text-zinc-400">
                 No expenses logged in this window — record rent, salaries and
-                other running costs below to complete the picture.
+                other running costs under Purchases & expenses.
               </p>
             ) : (
               <div className="mt-3 space-y-2">
@@ -276,46 +256,13 @@ export default function AccountingPage() {
         </div>
       </Card>
 
-      {/* Expense log + entry form */}
-      <div className="mt-6 grid gap-6 lg:grid-cols-[1fr_360px]">
-        <div>
-          <h2 className="mb-3 text-sm font-semibold text-zinc-700">
-            Expenses this period · {money(report.totalExpenses)}
-          </h2>
-          {report.expenses.length === 0 ? (
-            <EmptyState>
-              {data.expenses.length === 0
-                ? "No expenses logged yet — record the first one on the right."
-                : "No expenses in this period."}
-            </EmptyState>
-          ) : (
-            <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white">
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[560px] text-sm">
-                  <thead className="bg-zinc-50 text-left text-xs uppercase text-zinc-500">
-                    <tr>
-                      <th className="px-4 py-2 font-medium">Date</th>
-                      <th className="px-4 py-2 font-medium">Expense</th>
-                      <th className="px-4 py-2 font-medium">Category</th>
-                      <th className="px-4 py-2 text-right font-medium">
-                        Amount
-                      </th>
-                      <th className="px-4 py-2 print:hidden" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {report.expenses.map((e) => (
-                      <ExpenseRow key={e.id} expense={e} />
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <AddExpenseForm />
-      </div>
+      <p className="mt-4 text-sm text-zinc-600 print:hidden">
+        Expenses are recorded and listed under{" "}
+        <Link href="/admin/purchases" className="font-medium text-teal-700 underline">
+          Purchases &amp; expenses
+        </Link>
+        .
+      </p>
     </div>
   );
 }
@@ -350,166 +297,5 @@ function PnlLine({
         {money(Math.abs(amount))}
       </span>
     </div>
-  );
-}
-
-function ExpenseRow({ expense }: { expense: Expense }) {
-  const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  const remove = async () => {
-    setBusy(true);
-    await deleteExpense(expense.id);
-    setBusy(false);
-    setConfirming(false);
-  };
-
-  return (
-    <tr className="border-t border-zinc-100">
-      <td className="whitespace-nowrap px-4 py-2 text-zinc-600">
-        {new Date(expense.date).toLocaleDateString("en-KE", {
-          day: "numeric",
-          month: "short",
-          year: "numeric",
-          timeZone: "UTC",
-        })}
-      </td>
-      <td className="px-4 py-2">
-        <span className="font-medium text-zinc-800">{expense.description}</span>
-        {expense.recordedBy && (
-          <p className="text-xs text-zinc-400">by {expense.recordedBy}</p>
-        )}
-      </td>
-      <td className="px-4 py-2">
-        <span
-          className={cn(
-            "rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ring-inset",
-            CATEGORY_STYLE[expense.category],
-          )}
-        >
-          {CATEGORY_LABELS[expense.category]}
-        </span>
-      </td>
-      <td className="px-4 py-2 text-right tabular-nums font-medium">
-        {money(expense.amount)}
-      </td>
-      <td className="px-4 py-2 text-right print:hidden">
-        {confirming ? (
-          <span className="inline-flex items-center gap-1.5">
-            <Button size="sm" variant="danger" onClick={remove} disabled={busy}>
-              {busy ? "Deleting…" : "Delete"}
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setConfirming(false)}
-              disabled={busy}
-            >
-              Cancel
-            </Button>
-          </span>
-        ) : (
-          <Button size="sm" variant="ghost" onClick={() => setConfirming(true)}>
-            Delete
-          </Button>
-        )}
-      </td>
-    </tr>
-  );
-}
-
-function AddExpenseForm() {
-  const empty = {
-    description: "",
-    category: "supplies" as ExpenseCategory,
-    amount: "",
-    date: todayInput(),
-  };
-  const [form, setForm] = useState(empty);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const set =
-    (k: keyof typeof form) => (e: { target: { value: string } }) =>
-      setForm((f) => ({ ...f, [k]: e.target.value }));
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setBusy(true);
-    const err = await addExpense({
-      description: form.description,
-      category: form.category,
-      amount: Number(form.amount),
-      date: form.date,
-    });
-    setBusy(false);
-    if (err) {
-      setError(err);
-      return;
-    }
-    setForm({ ...empty, date: form.date });
-  };
-
-  return (
-    <Card className="self-start print:hidden">
-      <h2 className="mb-4 text-sm font-semibold text-zinc-700">
-        Record expense
-      </h2>
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        <Field label="Description">
-          <input
-            className={inputClass}
-            value={form.description}
-            onChange={set("description")}
-            placeholder="e.g. July rent, electricity bill…"
-            required
-          />
-        </Field>
-        <Field label="Category">
-          <select
-            className={inputClass}
-            value={form.category}
-            onChange={set("category")}
-          >
-            {(Object.keys(CATEGORY_LABELS) as ExpenseCategory[]).map((c) => (
-              <option key={c} value={c}>
-                {CATEGORY_LABELS[c]}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Amount (KSh)">
-          <input
-            className={inputClass}
-            type="number"
-            min="1"
-            step="0.01"
-            value={form.amount}
-            onChange={set("amount")}
-            placeholder="e.g. 25000"
-            required
-          />
-        </Field>
-        <Field label="Date">
-          <input
-            className={inputClass}
-            type="date"
-            value={form.date}
-            onChange={set("date")}
-            max={todayInput()}
-            required
-          />
-        </Field>
-        {error && (
-          <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">
-            {error}
-          </p>
-        )}
-        <Button type="submit" disabled={busy}>
-          {busy ? "Saving…" : "Add expense"}
-        </Button>
-      </form>
-    </Card>
   );
 }

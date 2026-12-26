@@ -40,11 +40,12 @@ const CATEGORY_STYLE: Record<ExpenseCategory, string> = {
   other: "bg-zinc-100 text-zinc-600 ring-zinc-500/20",
 };
 
-type Period = "today" | "7d" | "30d" | "all";
+type Period = "today" | "7d" | "month" | "30d" | "all";
 
 const PERIODS: { key: Period; label: string }[] = [
   { key: "today", label: "Today" },
   { key: "7d", label: "Last 7 days" },
+  { key: "month", label: "This month" },
   { key: "30d", label: "Last 30 days" },
   { key: "all", label: "All time" },
 ];
@@ -52,6 +53,7 @@ const PERIODS: { key: Period; label: string }[] = [
 function periodStart(period: Period): number {
   const now = new Date();
   if (period === "all") return 0;
+  if (period === "month") return new Date(now.getFullYear(), now.getMonth(), 1).getTime();
   if (period === "today") {
     return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   }
@@ -69,7 +71,7 @@ function todayInput(): string {
 
 export default function AccountingPage() {
   const data = useClinic();
-  const [period, setPeriod] = useState<Period>("30d");
+  const [period, setPeriod] = useState<Period>("month");
 
   const report = useMemo(() => {
     const start = periodStart(period);

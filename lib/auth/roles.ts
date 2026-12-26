@@ -11,9 +11,6 @@ export type Role =
   | "lab"
   | "radiology"
   | "pharmacist"
-  // The software vendor's support account. Not a clinic user: it signs in with
-  // credentials from the server's .env, sees every page and branch, and can't
-  // change clinic data — only switch the system, branches and accounts on/off.
   | "developer";
 
 export type Permission =
@@ -236,6 +233,34 @@ export const NAV: NavItem[] = [
     roles: ["pharmacist", "admin"],
   },
   {
+    // Stock bought from suppliers: restocks the shelf and keeps what was paid.
+    href: "/admin/purchases",
+    label: "Purchases & expenses",
+    icon: "🛒",
+    roles: ["pharmacist", "admin"],
+  },
+  {
+    // Supplier records and what each one sells.
+    href: "/admin/suppliers",
+    label: "Suppliers",
+    icon: "🏭",
+    roles: ["pharmacist", "admin"],
+  },
+  {
+    // Active and low medicines, ready to turn into a supplier order.
+    href: "/admin/reorder",
+    label: "Reorder list",
+    icon: "📋",
+    roles: ["pharmacist", "admin"],
+  },
+  {
+    // Orders to suppliers: stock arrives when they are received.
+    href: "/admin/orders",
+    label: "Supplier orders",
+    icon: "🚚",
+    roles: ["pharmacist", "admin"],
+  },
+  {
     // Move stock between branches; batches keep their expiry.
     href: "/admin/transfers",
     label: "Stock transfers",
@@ -347,13 +372,20 @@ const SECTION_DEFS: {
     icon: "📅",
     hrefs: ["/appointments", "/doctors"],
   },
+  // Buying stock, in the order it is done.
+  {
+    key: "buying",
+    label: "Buying stock",
+    icon: "🚚",
+    hrefs: ["/admin/reorder", "/admin/orders", "/admin/suppliers"],
+  },
   {
     key: "money",
     label: "Money",
     icon: "💰",
-    hrefs: ["/sales", "/reports", "/admin/accounting", "/admin/reconciliation"],
+    hrefs: ["/sales", "/admin/purchases", "/reports", "/admin/accounting", "/admin/reconciliation"],
   },
-  {
+    {
     key: "inventory",
     label: "Inventory",
     icon: "📦",

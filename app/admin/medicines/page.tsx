@@ -1276,7 +1276,12 @@ function ImportGoodsModal({
         const strengthIdx = headers.findIndex((h) => h.includes("strength") || h.includes("dose") || h.includes("dosage"));
         const formIdx = headers.findIndex((h) => h.includes("form") || h.includes("type"));
         const costIdx = headers.findIndex((h) => h.includes("cost") || h.includes("buying"));
-        const priceIdx = headers.findIndex((h) => h.includes("price") || h.includes("selling") || h.includes("unit"));
+        // "CostPrice" contains "price" too: never read the cost column as the selling price.
+        const sellingIdx = headers.findIndex((h) => h.includes("selling") || h.includes("retail"));
+        const priceIdx =
+          sellingIdx !== -1
+            ? sellingIdx
+            : headers.findIndex((h, i) => i !== costIdx && !h.includes("buying") && (h.includes("price") || h.includes("unit")));
         const stockIdx = headers.findIndex((h) => h.includes("stock") || h.includes("qty") || h.includes("quantity"));
 
         if (nameIdx === -1) {

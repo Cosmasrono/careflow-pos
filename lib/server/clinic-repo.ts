@@ -2315,6 +2315,7 @@ export async function receiveStock(input: {
         input.batchNumber && `Batch ${input.batchNumber}`,
         expiryDate && `expires ${input.expiryDate}`,
         costPrice !== undefined && `cost KSh ${costPrice}`,
+        cleanText(input.notes, 100), // last: the Purchases page reads the supplier here
       ]
         .filter(Boolean)
         .join(", ") || "Delivery received",

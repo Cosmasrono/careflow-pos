@@ -7,6 +7,7 @@
 import { useState } from "react";
 import { AuthCard } from "@/components/AuthCard";
 import { Button, Field, Spinner, inputClass } from "@/components/ui";
+import { PasswordInput } from "@/components/PasswordInput";
 
 export default function DeveloperSignupPage() {
   const [name, setName] = useState("");
@@ -79,9 +80,8 @@ export default function DeveloperSignupPage() {
               />
             </Field>
             <Field label="Choose a password (10+ characters)">
-              <input
+              <PasswordInput
                 className={inputClass}
-                type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 autoComplete="new-password"
@@ -90,9 +90,8 @@ export default function DeveloperSignupPage() {
               />
             </Field>
             <Field label="Confirm password">
-              <input
+              <PasswordInput
                 className={inputClass}
-                type="password"
                 value={confirm}
                 onChange={(e) => setConfirm(e.target.value)}
                 autoComplete="new-password"

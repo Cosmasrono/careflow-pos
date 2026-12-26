@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { AuthCard } from "@/components/AuthCard";
 import { Button, Field, Spinner, inputClass } from "@/components/ui";
 import { notify } from "@/lib/toast";
+import { PasswordInput } from "@/components/PasswordInput";
 
 export default function ResetPasswordPage() {
   return (
@@ -91,9 +92,8 @@ function ResetForm() {
       </p>
       <form onSubmit={submit} className="flex flex-col gap-4">
         <Field label="New password">
-          <input
+          <PasswordInput
             className={inputClass}
-            type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoFocus
@@ -103,9 +103,8 @@ function ResetForm() {
           />
         </Field>
         <Field label="Confirm new password">
-          <input
+          <PasswordInput
             className={inputClass}
-            type="password"
             value={confirm}
             onChange={(e) => setConfirm(e.target.value)}
             autoComplete="new-password"

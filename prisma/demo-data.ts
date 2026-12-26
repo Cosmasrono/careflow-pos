@@ -284,6 +284,10 @@ async function generate(days: number, perDay: number) {
   });
   let mrnCounter = lastDemo ? Number(lastDemo.mrn.slice(MRN_PREFIX.length)) || 0 : 0;
 
+  // Screens show one branch's records, so demo rows need one too.
+  const mainBranch = await prisma.branch.findFirst({ where: { isMain: true } });
+  const branchId = mainBranch?.id;
+
   const CONSULT_FEE = 500;
   const startOfToday = new Date();
   startOfToday.setHours(0, 0, 0, 0);
@@ -614,6 +618,7 @@ async function generate(days: number, perDay: number) {
       data: rows.map((v) => ({
         ...v.data,
         patientId: patientIdByMrn.get(v.patientKey)!,
+        branchId,
       })) as never,
     }),
   );
@@ -632,7 +637,7 @@ async function generate(days: number, perDay: number) {
     const patientId = patientIdByMrn.get(v.patientKey)!;
     const visitId = visitIdByKey.get(`${patientId}|${v.createdAt.getTime()}`);
     if (!visitId) return [];
-    return v.orders.map((o) => ({ ...o, visitId }));
+    return v.orders.map((o) => ({ ...o, visitId, branchId }));
   });
   await insertMany("orders", orderRows, (rows) =>
     prisma.order.createMany({ data: rows as never }),

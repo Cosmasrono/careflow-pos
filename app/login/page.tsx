@@ -5,6 +5,7 @@ import { AuthCard } from "@/components/AuthCard";
 import { Button, Field, Spinner, inputClass } from "@/components/ui";
 import { homeForRole, type Role } from "@/lib/auth/roles";
 import { notify } from "@/lib/toast";
+import { PasswordInput } from "@/components/PasswordInput";
 
 type Mode = "loading" | "login" | "setup";
 
@@ -115,9 +116,8 @@ function LoginForm() {
           />
         </Field>
         <Field label="Password">
-          <input
+          <PasswordInput
             className={inputClass}
-            type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="current-password"
@@ -224,9 +224,8 @@ function SetupForm() {
           />
         </Field>
         <Field label="Choose a password">
-          <input
+          <PasswordInput
             className={inputClass}
-            type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="new-password"

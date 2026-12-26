@@ -584,3 +584,54 @@ model ServiceItem {
   active     Boolean        @default(true)
   createdAt  DateTime       @default(now())
 }
+
+// One medicine on a supplier order. medicineId is null when the supplier's
+// name didn't match the catalogue; it must be linked before it is received.
+type PurchaseLine {
+  id         String
+  medicineId String?
+  name       String
+  quantity   Int // ordered
+  received   Int    @default(0)
+  unitCost   Float
+  // Value of what has arrived, at the cost confirmed on each delivery.
+  receivedValue Float @default(0)
+}
+
+// Money paid to the supplier against an order.
+type SupplierPayment {
+  amount    Float
+  method    String // cash | mpesa | card | bank
+  reference String?
+  paidAt    DateTime
+  by        String?
+}
+
+// Stock ordered from a supplier. Ordering changes no stock; receiving does.
+model PurchaseOrder {
+  id        String         @id @default(auto()) @map("_id") @db.ObjectId
+  number    String
+  supplier  String
+  status    String         @default("ordered") // ordered | partial | received | cancelled
+  lines     PurchaseLine[]
+  payments  SupplierPayment[]
+  branchId  String?        @db.ObjectId
+  createdBy String?
+  // Bumped on every change, so two people can't receive the same goods twice.
+  version   Int            @default(0)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  @@index([createdAt])
+}
+
+// Who the clinic buys from, and which catalogue medicines each one sells.
+model Supplier {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  name        String
+  phone       String?
+  email       String?
+  medicineIds String[] @db.ObjectId
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}

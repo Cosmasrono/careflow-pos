@@ -14,17 +14,17 @@ import { RouteLoadingOverlay } from "./PageLoadGate";
 import { AiAssistant } from "./AiAssistant";
 import { BrandLogo } from "./BrandLogo";
 import { BranchSwitcher } from "./BranchSwitcher";
-import { MenuIcon, XIcon, LayoutDashboard, Store, Sparkles, Hospital, Users, Wallet, Settings, CalendarDays, Stethoscope, FlaskConical, Pill, Package, ArrowLeftRight, Building2, ChartNoAxesCombined, ClipboardList, UserPlus, ShieldCheck, ScrollText, ReceiptText, UserRound, ChevronDown, type LucideIcon } from "lucide-react";
+import { MenuIcon, XIcon, LayoutDashboard, Store, Sparkles, Hospital, Users, Wallet, Settings, CalendarDays, Stethoscope, FlaskConical, Pill, Package, ArrowLeftRight, Building2, ChartNoAxesCombined, ClipboardList, UserPlus, ShieldCheck, ScrollText, ReceiptText, UserRound, ChevronDown, ShoppingCart, Truck, type LucideIcon } from "lucide-react";
 
 const NAV_ICONS: Record<string, LucideIcon> = {
   developer: ShieldCheck, "/developer": ShieldCheck,
   dashboard: LayoutDashboard, "walk-in": Store, inventory: Package,
-  stations: Hospital, patients: Users, money: Wallet, setup: Settings,
+  stations: Hospital, patients: Users, money: Wallet, buying: Truck, setup: Settings,
   activity: CalendarDays, "/dashboard": LayoutDashboard, "/walk-in": Store,
   "/ai-insights": Sparkles, "/reception": UserPlus, "/doctor": Stethoscope,
   "/services": FlaskConical, "/pharmacy": Pill, "/reports": ChartNoAxesCombined, "/sales": ReceiptText,
   "/flow": ArrowLeftRight, "/patients": Users, "/activity": CalendarDays,
-  "/admin/medicines": Package, "/admin/transfers": ArrowLeftRight, "/admin/stock-log": ScrollText,
+  "/admin/medicines": Package, "/admin/purchases": ShoppingCart, "/admin/orders": Truck, "/admin/reorder": ClipboardList, "/admin/suppliers": Building2, "/admin/transfers": ArrowLeftRight, "/admin/stock-log": ScrollText,
   "/admin/branches": Building2, "/admin/services": FlaskConical,
   "/admin/accounting": Wallet, "/admin/reconciliation": ClipboardList,
   "/admin/users": Users, "/admin/settings": Settings,
